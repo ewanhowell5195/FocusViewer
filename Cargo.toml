@@ -1,0 +1,37 @@
+[workspace]
+members = ["crates/core", "crates/viewer", "crates/shell", "crates/menu"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+glam = "0.30"
+mimalloc = { version = "0.1", default-features = false }
+focusviewer = { path = "crates/core" }
+windows = "0.62"
+windows-core = "0.62"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false
+
+[profile.release.build-override]
+opt-level = 3

@@ -1,0 +1,22 @@
+{
+  "textureSize": [
+    64,
+    32
+  ],
+  "boxes": [
+    {
+      "coordinates": [
+        -4,
+        18,
+        -4,
+        8,
+        8,
+        8
+      ],
+      "textureOffset": [
+        0,
+        0
+      ]
+    }
+  ]
+}

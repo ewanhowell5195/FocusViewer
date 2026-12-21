@@ -1,0 +1,123 @@
+#usda 1.0
+(
+    upAxis = "Z"
+    metersPerUnit = 1
+    defaultPrim = "W"
+)
+def Xform "W"
+{
+    def "A" (
+        prepend references = @./parts/box.usda@
+    )
+    {
+        double3 xformOp:translate = (0, 0, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def "B" (
+        instanceable = true
+        prepend references = @./parts/box.usda@
+    )
+    {
+        double3 xformOp:translate = (3, 0, 0.5)
+        float xformOp:rotateZ = 45
+        float3 xformOp:scale = (0.5, 0.5, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+    }
+    def "Lost" (
+        prepend references = @./parts/nothere.usda@
+    )
+    {
+    }
+    def Sphere "S"
+    {
+        double radius = 0.7
+        color3f[] primvars:displayColor = [(0.1, 0.5, 0.9)]
+        double3 xformOp:translate = (-3, 0, 0.7)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Cylinder "Cy"
+    {
+        uniform token axis = "X"
+        double radius = 0.3
+        double height = 1.5
+        color3f[] primvars:displayColor = [(0.9, 0.5, 0.1)]
+        double3 xformOp:translate = (-3, -2.5, 0.3)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Cone "Co"
+    {
+        double radius = 0.5
+        double height = 1.4
+        double3 xformOp:translate = (-1, -2.5, 0.7)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Capsule "Ca"
+    {
+        double radius = 0.35
+        double height = 0.8
+        double3 xformOp:translate = (1, -2.5, 0.75)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Cube "Hidden"
+    {
+        token visibility = "invisible"
+        double size = 20
+    }
+    def Cube "Guide"
+    {
+        uniform token purpose = "guide"
+        double size = 20
+    }
+    def PointInstancer "I"
+    {
+        int[] protoIndices = [0, 1, 0, 1, 0]
+        point3f[] positions = [(2, -2.5, 0.2), (2.5, -2.5, 0.2), (3, -2.5, 0.2), (3.5, -2.5, 0.2), (4, -2.5, 0.2)]
+        rel prototypes = [</W/I/Protos/a>, </W/I/Protos/b>]
+        def "Protos"
+        {
+            def Cube "a"
+            {
+                double size = 0.35
+                color3f[] primvars:displayColor = [(0.2, 0.8, 0.3)]
+            }
+            def Sphere "b"
+            {
+                double radius = 0.2
+                color3f[] primvars:displayColor = [(0.8, 0.2, 0.7)]
+            }
+        }
+    }
+    def Mesh "Card" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        uniform token orientation = "leftHanded"
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 3, 2, 1]
+        point3f[] points = [(-1, 0, 0), (1, 0, 0), (1, 0, 2), (-1, 0, 2)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        rel material:binding = </W/Cut>
+        double3 xformOp:translate = (-3, 2, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Material "Cut"
+    {
+        token outputs:surface.connect = </W/Cut/S.outputs:surface>
+        def Shader "S"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.9, 0.8, 0.2)
+            float inputs:opacity.connect = </W/Cut/T.outputs:r>
+            float inputs:opacityThreshold = 0.5
+            token outputs:surface
+        }
+        def Shader "T"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @parts/mask.png@
+            float outputs:r
+        }
+    }
+}

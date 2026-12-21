@@ -1,0 +1,186 @@
+mod bbmodel;
+mod bedrock;
+mod builder;
+mod collada;
+mod fbx;
+mod max;
+mod mesh;
+mod minecraft;
+mod off;
+mod optifine;
+mod ply;
+mod stl;
+mod three_mf;
+mod usd;
+mod vox;
+
+use crate::gltf::File;
+use anyhow::{Context, Result, bail};
+use glam::Vec3;
+use serde_json::Value;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+
+pub struct Format {
+    pub extension: &'static str,
+    pub needs_folder: bool,
+}
+
+const fn alone(extension: &'static str) -> Format {
+    Format { extension, needs_folder: false }
+}
+
+const fn linked(extension: &'static str) -> Format {
+    Format { extension, needs_folder: true }
+}
+
+pub const FORMATS: [Format; 20] = [
+    alone("glb"),
+    linked("gltf"),
+    linked("fbx"),
+    linked("obj"),
+    linked("mtl"),
+    alone("stl"),
+    alone("ply"),
+    linked("dae"),
+    alone("3mf"),
+    linked("3ds"),
+    alone("off"),
+    linked("usd"),
+    linked("usda"),
+    linked("usdc"),
+    alone("usdz"),
+    alone("vox"),
+    linked("bbmodel"),
+    linked("json"),
+    linked("jem"),
+    linked("jpm"),
+];
+
+const MAX_UNPACKED: u64 = 1 << 31;
+
+pub fn is_model(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| FORMATS.iter().any(|format| extension.eq_ignore_ascii_case(format.extension)))
+}
+
+type Archive = zip::ZipArchive<Cursor<Vec<u8>>>;
+
+fn names(archive: &Archive) -> Vec<String> {
+    archive.file_names().map(|name| name.map(|name| name.into_owned()).unwrap_or_default()).collect()
+}
+
+fn unpack(archive: &mut Archive, name: &str) -> Result<Vec<u8>> {
+    let index = names(archive).iter().position(|known| known.trim_start_matches('/').eq_ignore_ascii_case(name.trim_start_matches('/'))).with_context(|| format!("\"{name}\" is missing from the file"))?;
+    let entry = archive.by_index(index)?;
+    let mut bytes = Vec::with_capacity(entry.size().min(MAX_UNPACKED) as usize);
+    entry.take(MAX_UNPACKED).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn text(bytes: &[u8]) -> String {
+    let pairs = |order: fn([u8; 2]) -> u16| bytes[2..].as_chunks::<2>().0.iter().map(|pair| order(*pair)).collect::<Vec<u16>>();
+    match bytes {
+        [0xff, 0xfe, ..] => String::from_utf16_lossy(&pairs(u16::from_le_bytes)),
+        [0xfe, 0xff, ..] => String::from_utf16_lossy(&pairs(u16::from_be_bytes)),
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+fn json_kind(bytes: &[u8]) -> Option<&'static str> {
+    let value = bedrock::lenient(&text(bytes))?;
+    if minecraft::recognises(&value) {
+        Some("minecraft")
+    } else if bedrock::recognises(&value) {
+        Some("bedrock")
+    } else {
+        None
+    }
+}
+
+pub fn model_json(bytes: &[u8]) -> bool {
+    json_kind(bytes).is_some()
+}
+
+fn recognise(bytes: &[u8], extension: &str) -> &'static str {
+    let head = &bytes[..bytes.len().min(4096)];
+    let holds = |what: &[u8]| head.windows(what.len()).any(|window| window == what);
+    let start = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head).trim_ascii_start();
+    match start {
+        _ if bytes.starts_with(b"glTF") => "glb",
+        _ if extension == "jem" || extension == "jpm" => "optifine",
+        _ if extension == "bbmodel" || start.starts_with(b"<lz>") || (start.starts_with(b"{") && holds(b"\"model_format\"")) => "bbmodel",
+        _ if bytes.starts_with(b"Kaydara FBX") => "fbx",
+        _ if bytes.starts_with(b"VOX ") => "vox",
+        _ if bytes.starts_with(b"PXR-USDC") => "usdc",
+        _ if bytes.starts_with(b"#usda") => "usda",
+        _ if bytes.starts_with(b"PK\x03\x04") => if extension == "3mf" || holds(b"3dmodel") || holds(b"[Content_Types]") { "3mf" } else { "usdz" },
+        _ if bytes.starts_with(b"ply\n") || bytes.starts_with(b"ply\r") => "ply",
+        _ if stl::is_binary(bytes) => "stl",
+        [b'{', ..] if extension == "json" || !holds(b"\"asset\"") => json_kind(bytes).unwrap_or("gltf"),
+        [b'{', ..] => "gltf",
+        [b'<', ..] => "dae",
+        _ if start.starts_with(b"solid") && extension != "obj" => "stl",
+        _ => FORMATS.iter().map(|format| format.extension).find(|known| *known == extension).unwrap_or(if off::is_off(start) { "off" } else { "" }),
+    }
+}
+
+fn pack_root(path: &Path, inside: &str) -> Option<PathBuf> {
+    path.ancestors().skip(1).find(|folder| folder.file_name().is_some_and(|name| name.eq_ignore_ascii_case(inside))).and_then(Path::parent).map(Path::to_path_buf)
+}
+
+fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value.get(key).and_then(Value::as_array).map_or(&[][..], Vec::as_slice)
+}
+
+fn number(value: &Value, key: &str, default: f32) -> f32 {
+    value.get(key).and_then(Value::as_f64).map_or(default, |number| number as f32)
+}
+
+fn flag(value: &Value, key: &str) -> Option<bool> {
+    value.get(key).and_then(Value::as_bool)
+}
+
+fn floats<const N: usize>(value: Option<&Value>, default: [f32; N]) -> [f32; N] {
+    let Some(list) = value.and_then(Value::as_array) else { return default };
+    std::array::from_fn(|at| list.get(at).and_then(Value::as_f64).map_or(default[at], |number| number as f32))
+}
+
+fn triple(value: Option<&Value>, default: Vec3) -> Vec3 {
+    Vec3::from_array(floats(value, default.to_array()))
+}
+
+fn facing(direction: &str) -> Vec3 {
+    match direction {
+        "north" => Vec3::NEG_Z,
+        "south" => Vec3::Z,
+        "east" => Vec3::X,
+        "west" => Vec3::NEG_X,
+        "up" => Vec3::Y,
+        _ => Vec3::NEG_Y,
+    }
+}
+
+pub fn read(bytes: Vec<u8>, path: Option<&Path>) -> Result<File> {
+    let extension = path.and_then(Path::extension).map(|extension| extension.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let folder = path.and_then(Path::parent);
+    match recognise(&bytes, &extension) {
+        "glb" | "gltf" => File::parse(bytes, folder),
+        "fbx" => fbx::read(&bytes, folder, false),
+        "obj" => fbx::read(&bytes, folder, true),
+        "mtl" => fbx::read_library(&bytes, folder),
+        "stl" => stl::read(&bytes),
+        "ply" => ply::read(&bytes),
+        "dae" => collada::read(&text(&bytes), folder),
+        "3mf" => three_mf::read(bytes),
+        "3ds" => max::read(&bytes, folder),
+        "off" => off::read(&bytes),
+        "usd" | "usda" | "usdc" | "usdz" => usd::read(bytes, path),
+        "vox" => vox::read(&bytes),
+        "bbmodel" => bbmodel::read(&text(&bytes), folder),
+        "minecraft" => minecraft::read(&text(&bytes), path),
+        "optifine" => optifine::read(&text(&bytes), path),
+        "bedrock" => bedrock::read(&text(&bytes), path),
+        _ => bail!("this is not a kind of model that can be opened"),
+    }
+}

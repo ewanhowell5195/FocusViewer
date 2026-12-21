@@ -1,0 +1,79 @@
+#usda 1.0
+(
+    defaultPrim = "Box"
+)
+def Xform "Box"
+{
+    def Mesh "M"
+    {
+        int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 2, 3, 7, 6, 0, 4, 7, 3, 1, 2, 6, 5]
+        point3f[] points = [(-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1), (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)]
+        texCoord2f[] primvars:st = [(0, 0), (0, 1), (1, 1), (1, 0), (0, 0), (1, 0), (1, 1), (0, 1), (0, 0), (1, 0), (1, 1), (0, 1), (0, 0), (1, 0), (1, 1), (0, 1), (0, 0), (0, 1), (1, 1), (1, 0), (0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "faceVarying"
+        )
+        uniform token subdivisionScheme = "none"
+        rel material:binding = </Box/Mat>
+        def GeomSubset "top"
+        {
+            uniform token elementType = "face"
+            uniform token familyName = "materialBind"
+            int[] indices = [1]
+            rel material:binding = </Box/Red>
+        }
+    }
+    def Material "Red"
+    {
+        token outputs:surface.connect = </Box/Red/S.outputs:surface>
+        def Shader "S"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.8, 0.05, 0.05)
+            token outputs:surface
+        }
+    }
+    def Material "Mat"
+    {
+        token outputs:surface.connect = </Box/Mat/S.outputs:surface>
+        def Shader "S"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor.connect = </Box/Mat/T.outputs:rgb>
+            float inputs:roughness.connect = </Box/Mat/O.outputs:g>
+            float inputs:metallic.connect = </Box/Mat/O.outputs:b>
+            float inputs:occlusion.connect = </Box/Mat/O.outputs:r>
+            token outputs:surface
+        }
+        def Shader "T"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./checker.png@
+            float2 inputs:st.connect = </Box/Mat/X.outputs:result>
+            token inputs:wrapS = "repeat"
+            token inputs:wrapT = "repeat"
+            float3 outputs:rgb
+        }
+        def Shader "O"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./orm.png@
+            float2 inputs:st.connect = </Box/Mat/P.outputs:result>
+            float outputs:r
+            float outputs:g
+            float outputs:b
+        }
+        def Shader "X"
+        {
+            uniform token info:id = "UsdTransform2d"
+            float2 inputs:in.connect = </Box/Mat/P.outputs:result>
+            float2 inputs:scale = (2, 2)
+            float2 outputs:result
+        }
+        def Shader "P"
+        {
+            uniform token info:id = "UsdPrimvarReader_float2"
+            string inputs:varname = "st"
+            float2 outputs:result
+        }
+    }
+}

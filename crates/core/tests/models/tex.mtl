@@ -1,0 +1,30 @@
+newmtl m0
+Kd 1 1 1
+map_Kd c.tga
+newmtl m1
+Kd 1 1 1
+map_Kd c.bmp
+newmtl m2
+Kd 1 1 1
+map_Kd c.gif
+newmtl m3
+Kd 1 1 1
+map_Kd c.tiff
+newmtl m4
+Kd 1 1 1
+map_Kd c.webp
+newmtl m5
+Kd 1 1 1
+map_Kd c.jpg
+newmtl m6
+Kd 1 1 1
+map_Kd c.dds
+newmtl m7
+Kd 1 1 1
+map_Kd bc1.dds
+newmtl m8
+Kd 1 1 1
+map_Kd bc3.dds
+newmtl m9
+Kd 1 1 1
+map_Kd bc5.dds

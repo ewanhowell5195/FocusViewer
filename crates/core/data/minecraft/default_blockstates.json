@@ -1,0 +1,226 @@
+{
+  "_generated": "from minecraft 26.4 by tools/generate/generate.js",
+  "properties": {
+    "age": "0",
+    "attached": "false",
+    "attachment": "floor",
+    "axis": "y",
+    "berries": "false",
+    "bites": "0",
+    "bloom": "false",
+    "bottom": "false",
+    "can_summon": "false",
+    "candles": "1",
+    "charges": "0",
+    "conditional": "false",
+    "copper_golem_pose": "standing",
+    "cracked": "false",
+    "crafting": "false",
+    "creaking_heart_state": "uprooted",
+    "delay": "1",
+    "disarmed": "false",
+    "distance": "7",
+    "down": "false",
+    "drag": "true",
+    "dusted": "0",
+    "east": "false",
+    "eggs": "1",
+    "enabled": "true",
+    "extended": "false",
+    "eye": "false",
+    "face": "wall",
+    "facing": "north",
+    "flower_amount": "1",
+    "half": "bottom",
+    "hanging": "false",
+    "has_book": "false",
+    "has_bottle_0": "false",
+    "has_bottle_1": "false",
+    "has_bottle_2": "false",
+    "has_record": "false",
+    "hatch": "0",
+    "hinge": "left",
+    "honey_level": "0",
+    "hydration": "0",
+    "in_wall": "false",
+    "instrument": "harp",
+    "inverted": "false",
+    "layers": "1",
+    "leaves": "none",
+    "level": "0",
+    "lit": "false",
+    "locked": "false",
+    "mode": "compare",
+    "moisture": "0",
+    "natural": "false",
+    "north": "false",
+    "note": "0",
+    "occupied": "false",
+    "ominous": "false",
+    "open": "false",
+    "orientation": "north_up",
+    "part": "foot",
+    "persistent": "false",
+    "pickles": "1",
+    "playlist_mode": "false",
+    "potent_sulfur_state": "dry",
+    "power": "0",
+    "powered": "false",
+    "rotation": "8",
+    "sculk_sensor_phase": "inactive",
+    "segment_amount": "1",
+    "shape": "straight",
+    "short": "false",
+    "shrieking": "false",
+    "side_chain": "unconnected",
+    "signal_fire": "false",
+    "slot_0_occupied": "false",
+    "slot_1_occupied": "false",
+    "slot_2_occupied": "false",
+    "slot_3_occupied": "false",
+    "slot_4_occupied": "false",
+    "slot_5_occupied": "false",
+    "snowy": "false",
+    "south": "false",
+    "stage": "0",
+    "thickness": "tip",
+    "tilt": "none",
+    "tip": "true",
+    "trial_spawner_state": "inactive",
+    "triggered": "false",
+    "type": "bottom",
+    "unstable": "false",
+    "up": "true",
+    "vault_state": "inactive",
+    "vertical_direction": "up",
+    "waterlogged": "false",
+    "west": "false"
+  },
+  "blocks": [
+    {
+      "match": "*wall|redstone_wire",
+      "defaults": {
+        "east": "none",
+        "north": "none",
+        "south": "none",
+        "west": "none"
+      }
+    },
+    {
+      "match": "*_door|*grass|large_fern|lilac|peony|pitcher_crop|pitcher_plant|rose_bush|small_dripleaf|sunflower",
+      "defaults": {
+        "half": "lower"
+      }
+    },
+    {
+      "match": "*coral|*fan|conduit|sea_pickle",
+      "defaults": {
+        "waterlogged": "true"
+      }
+    },
+    {
+      "match": "*box|*bud|*rod|amethyst_cluster|ice_crystal",
+      "defaults": {
+        "facing": "up"
+      }
+    },
+    {
+      "match": "*chest",
+      "defaults": {
+        "type": "single"
+      }
+    },
+    {
+      "match": "creeper_head|dragon_head|piglin_head|player_head|skeleton_skull|wither_skeleton_skull|zombie_head",
+      "defaults": {
+        "rotation": "0"
+      }
+    },
+    {
+      "match": "chorus_plant|fire|glow_lichen|resin_clump|sculk_vein|vine",
+      "defaults": {
+        "up": "false"
+      }
+    },
+    {
+      "match": "*campfire|*torch",
+      "defaults": {
+        "lit": "true"
+      }
+    },
+    {
+      "match": "*rail",
+      "defaults": {
+        "shape": "north_south"
+      }
+    },
+    {
+      "match": "*_mushroom_block|mushroom_stem",
+      "defaults": {
+        "down": "true",
+        "east": "true",
+        "north": "true",
+        "south": "true",
+        "west": "true"
+      }
+    },
+    {
+      "match": "*cauldron",
+      "defaults": {
+        "level": "1"
+      }
+    },
+    {
+      "match": "moving_piston|piston_head",
+      "defaults": {
+        "type": "normal"
+      }
+    },
+    {
+      "match": "nether_portal",
+      "defaults": {
+        "axis": "x"
+      }
+    },
+    {
+      "match": "pale_moss_carpet",
+      "defaults": {
+        "bottom": "true",
+        "east": "none",
+        "north": "none",
+        "south": "none",
+        "west": "none"
+      }
+    },
+    {
+      "match": "hopper",
+      "defaults": {
+        "facing": "down"
+      }
+    },
+    {
+      "match": "observer",
+      "defaults": {
+        "facing": "south"
+      }
+    },
+    {
+      "match": "light",
+      "defaults": {
+        "level": "15"
+      }
+    },
+    {
+      "match": "structure_block",
+      "defaults": {
+        "mode": "load"
+      }
+    },
+    {
+      "match": "test_block",
+      "defaults": {
+        "mode": "start"
+      }
+    }
+  ]
+}

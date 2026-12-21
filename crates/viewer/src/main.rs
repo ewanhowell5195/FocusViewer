@@ -1,0 +1,379 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+use anyhow::{Context, Result};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use viewer::handlers::PROGRAM;
+use viewer::install::{self, Place, install, uninstall};
+use viewer::package;
+use viewer::setup::{self, Offer, Outcome, SETUP};
+use viewer::thumbnails::{SERVE, serve};
+use viewer::update::UPDATE;
+use viewer::{Source, Viewer, system};
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn tell(text: &str, icon: MESSAGEBOX_STYLE) {
+    let text = system::wide(text);
+    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("FocusViewer"), icon) };
+}
+
+fn has_terminal() -> bool {
+    unsafe { GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|handle| !handle.is_invalid()) || AttachConsole(ATTACH_PARENT_PROCESS).is_ok() }
+}
+
+fn report(result: Result<()>, done: &str) {
+    match (result, has_terminal()) {
+        (Ok(()), true) => println!("\n{done}"),
+        (Ok(()), false) => tell(done, MB_ICONINFORMATION),
+        (Err(error), terminal) => {
+            if terminal { eprintln!("\n{error:#}") } else { tell(&format!("{error:#}"), MB_ICONERROR) }
+            std::process::exit(1);
+        }
+    }
+}
+
+fn view(path: Option<OsString>) -> Result<()> {
+    let path = path.map(std::path::absolute).transpose()?;
+    let window = Viewer::open(path.map(Source::File))?;
+    if !outside_install_folder() {
+        Viewer::check_for_updates(window);
+    }
+    let mut message = MSG::default();
+    while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    Ok(())
+}
+
+struct SetUp {
+    done: String,
+    open_defaults: bool,
+}
+
+fn set_up(interactive: bool) -> Result<Option<SetUp>> {
+    let program = std::env::current_exe()?;
+    let from = program.parent().context("the program has no folder")?;
+    let place = Place::standard()?;
+    let result = match stage(&program, from)? {
+        Some(stage) => {
+            let result = set_up_in(&stage, &place, interactive);
+            let _ = std::fs::remove_dir_all(&stage);
+            result
+        }
+        None => set_up_in(from, &place, interactive),
+    };
+    if matches!(result, Ok(Some(_))) {
+        install::restart_previews(&place)?;
+    }
+    result
+}
+
+#[cfg(feature = "bundle")]
+const BUNDLED: &[(&str, &[u8])] = &[(viewer::handlers::LIBRARY, include_bytes!(env!("FOCUSVIEWER_SHELL"))), (viewer::handlers::MENU_LIBRARY, include_bytes!(env!("FOCUSVIEWER_MENU")))];
+#[cfg(not(feature = "bundle"))]
+const BUNDLED: &[(&str, &[u8])] = &[];
+
+fn stage(program: &Path, from: &Path) -> Result<Option<PathBuf>> {
+    if BUNDLED.is_empty() || BUNDLED.iter().all(|(name, _)| from.join(name).is_file()) {
+        return Ok(None);
+    }
+    let stage = std::env::temp_dir().join(format!("FocusViewer-setup-{}", std::process::id()));
+    std::fs::create_dir_all(&stage).with_context(|| format!("{} could not be created", stage.display()))?;
+    std::fs::copy(program, stage.join(PROGRAM)).with_context(|| format!("{PROGRAM} could not be copied to {}", stage.display()))?;
+    for (name, bytes) in BUNDLED {
+        std::fs::write(stage.join(name), bytes).with_context(|| format!("{name} could not be written to {}", stage.display()))?;
+    }
+    Ok(Some(stage))
+}
+
+fn set_up_in(from: &Path, place: &Place, interactive: bool) -> Result<Option<SetUp>> {
+    let current = install::current(place)?;
+    let update = install::differs(from, place)?;
+    let mut choices = match &current {
+        Some(choices) => choices.clone(),
+        None => install::defaults(place)?,
+    };
+    if interactive {
+        let new_menu = if package::supported() { Some(package::needs_admin(&place.folder)?) } else { None };
+        match setup::ask(&choices, &Offer { installed: current.is_some(), update, new_menu })? {
+            Outcome::Apply(chosen) => choices = chosen,
+            Outcome::Uninstall => {
+                uninstall(place)?;
+                return Ok(Some(SetUp { done: "FocusViewer is uninstalled.".into(), open_defaults: false }));
+            }
+            Outcome::Cancel => return Ok(None),
+        }
+    }
+    let mut installed = install(from, place, &choices)?;
+    if let Some(before) = &current {
+        installed.chosen_elsewhere.retain(|extension| !before.opening.contains(extension));
+    }
+    let mut done = match (update, current.is_some()) {
+        (true, _) => "FocusViewer is updated.".to_string(),
+        (false, true) => "FocusViewer settings are saved.".to_string(),
+        (false, false) => "FocusViewer is installed.".to_string(),
+    };
+    if installed.menu_declined {
+        done += "\n\nAdmin access was declined, so Preview with FocusViewer is only under Show more options.";
+    }
+    let open_defaults = !installed.chosen_elsewhere.is_empty();
+    if open_defaults {
+        let list: Vec<String> = installed.chosen_elsewhere.iter().map(|extension| format!(".{extension}")).collect();
+        done += &format!("\n\nYou picked another app to open {} before, and Windows only lets you change that yourself. Default apps opens next so you can pick FocusViewer.", list.join(", "));
+    }
+    Ok(Some(SetUp { done, open_defaults }))
+}
+
+fn finish_setup(interactive: bool) {
+    match set_up(interactive) {
+        Ok(Some(set_up)) => {
+            report(Ok(()), &set_up.done);
+            if set_up.open_defaults {
+                unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppUser=FocusViewer"), None, None, SW_SHOWNORMAL) };
+            }
+        }
+        Ok(None) => {}
+        Err(error) => report(Err(error), ""),
+    }
+}
+
+fn outside_install_folder() -> bool {
+    let program = std::env::current_exe().ok().and_then(|program| std::fs::canonicalize(program.parent()?).ok());
+    let folder = Place::standard().ok().and_then(|place| std::fs::canonicalize(place.folder).ok());
+    is_outside(program, folder)
+}
+
+fn is_outside(program: Option<PathBuf>, folder: Option<PathBuf>) -> bool {
+    program.is_some() && program != folder
+}
+
+#[derive(Debug, PartialEq)]
+enum Action {
+    Serve,
+    Install,
+    Update,
+    Setup,
+    AddMenu,
+    Uninstall,
+    View(Option<OsString>),
+}
+
+fn route(args: &[OsString], outside_install_folder: impl FnOnce() -> bool) -> Action {
+    match args.first().and_then(|arg| arg.to_str()) {
+        Some(SERVE) => Action::Serve,
+        Some("--install") => Action::Install,
+        Some(UPDATE) => Action::Update,
+        Some(SETUP) => Action::Setup,
+        None if args.is_empty() && outside_install_folder() => Action::Setup,
+        Some(package::ADD) => Action::AddMenu,
+        Some("--uninstall") => Action::Uninstall,
+        _ => Action::View(args.first().cloned()),
+    }
+}
+
+fn add_menu(args: &[OsString]) -> Result<()> {
+    let (Some(package), Some(folder)) = (args.get(1), args.get(2)) else { anyhow::bail!("{} needs a package and a folder", package::ADD) };
+    let result = package::add(package.as_ref(), folder.as_ref());
+    if let Err(error) = &result {
+        let _ = std::fs::write(package::error_file(Path::new(package)), format!("{error:#}"));
+    }
+    result
+}
+
+fn exit_on_error<T>(result: Result<T>) {
+    if let Err(error) = result {
+        eprintln!("{error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn main() {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match route(&args, outside_install_folder) {
+        Action::Serve => exit_on_error(serve()),
+        Action::Install => finish_setup(false),
+        Action::Update => exit_on_error(set_up(false)),
+        Action::Setup => finish_setup(true),
+        Action::AddMenu => {
+            if add_menu(&args).is_err() {
+                std::process::exit(1);
+            }
+        }
+        Action::Uninstall => report(Place::standard().and_then(|place| uninstall(&place)), "FocusViewer is uninstalled."),
+        Action::View(path) => {
+            if let Err(error) = view(path) {
+                tell(&format!("{error:#}"), MB_ICONERROR);
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::ffi::OsStringExt;
+    use viewer::handlers::{LIBRARY, MENU_LIBRARY, PROGRAM};
+    use viewer::system::wide;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteTreeW, RegSetKeyValueW};
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    fn never() -> bool {
+        panic!("the install folder only matters without arguments")
+    }
+
+    #[test]
+    fn a_bundled_program_stages_its_libraries_only_when_they_are_missing() {
+        let folder = std::env::temp_dir().join(format!("focusviewer-test-stage-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join(PROGRAM);
+        std::fs::write(&program, "the program").unwrap();
+        let staged = stage(&program, &folder).unwrap();
+        if BUNDLED.is_empty() {
+            assert_eq!(staged, None);
+        } else {
+            let staged = staged.unwrap();
+            assert_eq!(std::fs::read(staged.join(PROGRAM)).unwrap(), b"the program");
+            for (name, bytes) in BUNDLED {
+                assert_eq!(std::fs::read(staged.join(name)).unwrap(), *bytes, "{name}");
+                std::fs::write(folder.join(name), bytes).unwrap();
+            }
+            std::fs::remove_dir_all(&staged).unwrap();
+            assert_eq!(stage(&program, &folder).unwrap(), None);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn arguments_pick_the_action() {
+        assert_eq!(route(&args(&["--thumbnails"]), never), Action::Serve);
+        assert_eq!(route(&args(&[SERVE]), never), Action::Serve);
+        assert_eq!(route(&args(&["--install"]), never), Action::Install);
+        assert_eq!(route(&args(&["--update"]), never), Action::Update);
+        assert_eq!(route(&args(&["--setup"]), never), Action::Setup);
+        assert_eq!(route(&args(&[SETUP]), never), Action::Setup);
+        assert_eq!(route(&args(&["--uninstall"]), never), Action::Uninstall);
+        assert_eq!(route(&args(&["--add-menu-package", "a.msix", "C:\\folder"]), never), Action::AddMenu);
+        assert_eq!(route(&args(&[package::ADD]), never), Action::AddMenu);
+        assert_eq!(route(&args(&["model.glb"]), never), Action::View(Some("model.glb".into())));
+        assert_eq!(route(&args(&["C:\\models\\a b.obj", "--setup"]), never), Action::View(Some("C:\\models\\a b.obj".into())));
+        assert_eq!(route(&args(&["--Setup"]), never), Action::View(Some("--Setup".into())));
+        assert_eq!(route(&args(&["--install", "extra"]), never), Action::Install);
+        assert_eq!(route(&args(&[""]), never), Action::View(Some("".into())));
+    }
+
+    #[test]
+    fn no_arguments_open_setup_only_outside_the_install_folder() {
+        assert_eq!(route(&[], || true), Action::Setup);
+        assert_eq!(route(&[], || false), Action::View(None));
+    }
+
+    #[test]
+    fn a_path_that_is_not_unicode_still_opens() {
+        let odd = OsString::from_wide(&[0x61, 0xd800, 0x2e, 0x67, 0x6c, 0x62]);
+        assert!(odd.to_str().is_none());
+        assert_eq!(route(std::slice::from_ref(&odd), never), Action::View(Some(odd)));
+    }
+
+    #[test]
+    fn the_install_folder_is_told_apart() {
+        let here = Some(PathBuf::from("C:\\Users\\me\\AppData\\Local\\Programs\\FocusViewer"));
+        assert!(!is_outside(here.clone(), here.clone()));
+        assert!(is_outside(Some(PathBuf::from("C:\\Users\\me\\Downloads")), here.clone()));
+        assert!(is_outside(Some(PathBuf::from("C:\\Users\\me\\Downloads")), None));
+        assert!(!is_outside(None, here));
+        assert!(!is_outside(None, None));
+    }
+
+    #[test]
+    fn adding_the_menu_package_needs_a_package_and_a_folder() {
+        for given in [args(&[package::ADD]), args(&[package::ADD, "a.msix"])] {
+            let error = add_menu(&given).expect_err("missing arguments should fail");
+            assert_eq!(error.to_string(), "--add-menu-package needs a package and a folder");
+        }
+    }
+
+    struct Sandbox {
+        base: PathBuf,
+        from: PathBuf,
+        place: Place,
+    }
+
+    impl Sandbox {
+        fn new(name: &str) -> Self {
+            let base = std::env::temp_dir().join(format!("focusviewer-test-main{name}-{}", std::process::id()));
+            let from = base.join("from");
+            std::fs::create_dir_all(&from).unwrap();
+            for name in [PROGRAM, LIBRARY, MENU_LIBRARY] {
+                std::fs::write(from.join(name), name).unwrap();
+            }
+            let place = Place { software: format!("Software\\FocusViewerTestMain{name}{}", std::process::id()), folder: base.join("to"), menu: false };
+            Self { base, from, place }
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let key = wide(&self.place.software);
+            let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr())) };
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn a_silent_install_uses_the_defaults_then_keeps_the_choices() {
+        let sandbox = Sandbox::new("keeps");
+        let (from, place) = (&sandbox.from, &sandbox.place);
+        let defaults = install::defaults(place).unwrap();
+        let done = set_up_in(from, place, false).unwrap().unwrap();
+        assert_eq!(done.done, "FocusViewer is installed.");
+        assert!(!done.open_defaults);
+        assert_eq!(install::current(place).unwrap(), Some(defaults));
+
+        let mut fewer = install::current(place).unwrap().unwrap();
+        fewer.thumbnails.retain(|extension| *extension != "glb");
+        fewer.opening = vec!["obj", "stl"];
+        fewer.classic_menu = false;
+        install(from, place, &fewer).unwrap();
+        let done = set_up_in(from, place, false).unwrap().unwrap();
+        assert_eq!(done.done, "FocusViewer settings are saved.");
+        std::fs::write(from.join(LIBRARY), "a newer build").unwrap();
+        let done = set_up_in(from, place, false).unwrap().unwrap();
+        assert_eq!(done.done, "FocusViewer is updated.");
+        assert_eq!(install::current(place).unwrap(), Some(fewer));
+        uninstall(place).unwrap();
+        assert_eq!(install::current(place).unwrap(), None);
+    }
+
+    #[test]
+    fn a_first_install_says_which_defaults_the_user_must_change_and_later_ones_do_not() {
+        let sandbox = Sandbox::new("elsewhere");
+        let (from, place) = (&sandbox.from, &sandbox.place);
+        for extension in ["stl", "obj"] {
+            let key = wide(format!("{}\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.{extension}\\UserChoice", place.software));
+            let value: Vec<u8> = wide("Other.Viewer").iter().flat_map(|unit| unit.to_le_bytes()).collect();
+            let result = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), w!("ProgId"), REG_SZ.0, Some(value.as_ptr() as _), value.len() as u32) };
+            assert!(result.is_ok());
+        }
+        let done = set_up_in(from, place, false).unwrap().unwrap();
+        assert!(done.open_defaults);
+        assert_eq!(done.done, "FocusViewer is installed.\n\nYou picked another app to open .obj, .stl before, and Windows only lets you change that yourself. Default apps opens next so you can pick FocusViewer.");
+        std::fs::write(from.join(LIBRARY), "a newer build").unwrap();
+        let done = set_up_in(from, place, false).unwrap().unwrap();
+        assert!(!done.open_defaults, "an update with the same choices leaves Default apps closed");
+        assert_eq!(done.done, "FocusViewer is updated.");
+        uninstall(place).unwrap();
+    }
+}

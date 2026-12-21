@@ -1,0 +1,46 @@
+{
+  "textureSize": [
+    64,
+    32
+  ],
+  "texture": "creeper.png",
+  "models": [
+    {
+      "part": "body",
+      "id": "body",
+      "invertAxis": "xy",
+      "translate": [
+        0,
+        -18,
+        0
+      ],
+      "boxes": [
+        {
+          "coordinates": [
+            -4,
+            6,
+            -2,
+            8,
+            12,
+            4
+          ],
+          "textureOffset": [
+            16,
+            16
+          ]
+        }
+      ]
+    },
+    {
+      "part": "head",
+      "id": "head",
+      "invertAxis": "xy",
+      "translate": [
+        0,
+        -18,
+        0
+      ],
+      "model": "head.jpm"
+    }
+  ]
+}
