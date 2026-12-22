@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use viewer::handlers::PROGRAM;
-use viewer::install::{self, Place, install, uninstall};
+use viewer::install::{self, Choices, Place, install, uninstall};
 use viewer::package;
 use viewer::setup::{self, Offer, Outcome, SETUP};
 use viewer::thumbnails::{SERVE, serve};
@@ -57,6 +57,7 @@ fn view(path: Option<OsString>) -> Result<()> {
 struct SetUp {
     done: String,
     open_defaults: bool,
+    shown: bool,
 }
 
 fn set_up(interactive: bool) -> Result<Option<SetUp>> {
@@ -64,8 +65,13 @@ fn set_up(interactive: bool) -> Result<Option<SetUp>> {
     let from = program.parent().context("the program has no folder")?;
     let place = Place::standard()?;
     let result = match stage(&program, from)? {
+        Some(stage) if interactive => {
+            let code = relaunch(&stage);
+            let _ = std::fs::remove_dir_all(&stage);
+            std::process::exit(code?);
+        }
         Some(stage) => {
-            let result = set_up_in(&stage, &place, interactive);
+            let result = set_up_in(&stage, &place, false);
             let _ = std::fs::remove_dir_all(&stage);
             result
         }
@@ -77,44 +83,38 @@ fn set_up(interactive: bool) -> Result<Option<SetUp>> {
     result
 }
 
+fn relaunch(stage: &Path) -> Result<i32> {
+    let program = stage.join(PROGRAM);
+    let status = std::process::Command::new(&program).arg(SETUP).status().with_context(|| format!("{} could not be started", program.display()))?;
+    Ok(status.code().unwrap_or(1))
+}
+
 #[cfg(feature = "bundle")]
 const BUNDLED: &[(&str, &[u8])] = &[(viewer::handlers::LIBRARY, include_bytes!(env!("FOCUSVIEWER_SHELL"))), (viewer::handlers::MENU_LIBRARY, include_bytes!(env!("FOCUSVIEWER_MENU")))];
 #[cfg(not(feature = "bundle"))]
 const BUNDLED: &[(&str, &[u8])] = &[];
 
 fn stage(program: &Path, from: &Path) -> Result<Option<PathBuf>> {
-    if BUNDLED.is_empty() || BUNDLED.iter().all(|(name, _)| from.join(name).is_file()) {
+    if BUNDLED.is_empty() || (BUNDLED.iter().all(|(name, _)| from.join(name).is_file()) && ui::runtime::is_beside(from)) {
         return Ok(None);
     }
     let stage = std::env::temp_dir().join(format!("FocusViewer-setup-{}", std::process::id()));
     std::fs::create_dir_all(&stage).with_context(|| format!("{} could not be created", stage.display()))?;
-    std::fs::copy(program, stage.join(PROGRAM)).with_context(|| format!("{PROGRAM} could not be copied to {}", stage.display()))?;
+    let staged = stage.join(PROGRAM);
+    if std::fs::hard_link(program, &staged).is_err() {
+        std::fs::copy(program, &staged).with_context(|| format!("{PROGRAM} could not be copied to {}", stage.display()))?;
+    }
     for (name, bytes) in BUNDLED {
         std::fs::write(stage.join(name), bytes).with_context(|| format!("{name} could not be written to {}", stage.display()))?;
     }
+    #[cfg(feature = "bundle")]
+    ui::runtime::unpack(&stage).with_context(|| format!("the WinUI runtime could not be written to {}", stage.display()))?;
     Ok(Some(stage))
 }
 
-fn set_up_in(from: &Path, place: &Place, interactive: bool) -> Result<Option<SetUp>> {
-    let current = install::current(place)?;
-    let update = install::differs(from, place)?;
-    let mut choices = match &current {
-        Some(choices) => choices.clone(),
-        None => install::defaults(place)?,
-    };
-    if interactive {
-        let new_menu = if package::supported() { Some(package::needs_admin(&place.folder)?) } else { None };
-        match setup::ask(&choices, &Offer { installed: current.is_some(), update, new_menu })? {
-            Outcome::Apply(chosen) => choices = chosen,
-            Outcome::Uninstall => {
-                uninstall(place)?;
-                return Ok(Some(SetUp { done: "FocusViewer is uninstalled.".into(), open_defaults: false }));
-            }
-            Outcome::Cancel => return Ok(None),
-        }
-    }
-    let mut installed = install(from, place, &choices)?;
-    if let Some(before) = &current {
+fn apply(from: &Path, place: &Place, current: &Option<Choices>, update: bool, choices: &Choices) -> Result<SetUp> {
+    let mut installed = install(from, place, choices)?;
+    if let Some(before) = current {
         installed.chosen_elsewhere.retain(|extension| !before.opening.contains(extension));
     }
     let mut done = match (update, current.is_some()) {
@@ -130,13 +130,42 @@ fn set_up_in(from: &Path, place: &Place, interactive: bool) -> Result<Option<Set
         let list: Vec<String> = installed.chosen_elsewhere.iter().map(|extension| format!(".{extension}")).collect();
         done += &format!("\n\nYou picked another app to open {} before, and Windows only lets you change that yourself. Default apps opens next so you can pick FocusViewer.", list.join(", "));
     }
-    Ok(Some(SetUp { done, open_defaults }))
+    Ok(SetUp { done, open_defaults, shown: false })
+}
+
+fn set_up_in(from: &Path, place: &Place, interactive: bool) -> Result<Option<SetUp>> {
+    let current = install::current(place)?;
+    let update = install::differs(from, place)?;
+    let choices = match &current {
+        Some(choices) => choices.clone(),
+        None => install::defaults(place)?,
+    };
+    if !interactive {
+        return apply(from, place, &current, update, &choices).map(Some);
+    }
+    let new_menu = if package::supported() { Some(package::needs_admin(&place.folder)?) } else { None };
+    let mut finished = None;
+    setup::ask(&choices, &Offer { installed: current.is_some(), update, new_menu }, |outcome| {
+        let set_up = match outcome {
+            Outcome::Apply(chosen) => apply(from, place, &current, update, &chosen)?,
+            Outcome::Uninstall => {
+                uninstall(place)?;
+                SetUp { done: "FocusViewer is uninstalled.".into(), open_defaults: false, shown: false }
+            }
+        };
+        let done = set_up.done.clone();
+        finished = Some(SetUp { shown: true, ..set_up });
+        Ok(done)
+    })?;
+    Ok(finished)
 }
 
 fn finish_setup(interactive: bool) {
     match set_up(interactive) {
         Ok(Some(set_up)) => {
-            report(Ok(()), &set_up.done);
+            if !set_up.shown {
+                report(Ok(()), &set_up.done);
+            }
             if set_up.open_defaults {
                 unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppUser=FocusViewer"), None, None, SW_SHOWNORMAL) };
             }
@@ -316,8 +345,10 @@ mod tests {
             let base = std::env::temp_dir().join(format!("focusviewer-test-main{name}-{}", std::process::id()));
             let from = base.join("from");
             std::fs::create_dir_all(&from).unwrap();
-            for name in [PROGRAM, LIBRARY, MENU_LIBRARY] {
-                std::fs::write(from.join(name), name).unwrap();
+            for name in [PROGRAM, LIBRARY, MENU_LIBRARY].into_iter().chain(ui::runtime::FILES.iter().copied()) {
+                let file = from.join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, name).unwrap();
             }
             let place = Place { software: format!("Software\\FocusViewerTestMain{name}{}", std::process::id()), folder: base.join("to"), menu: false };
             Self { base, from, place }

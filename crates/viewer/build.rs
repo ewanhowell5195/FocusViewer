@@ -6,9 +6,11 @@ const MANIFEST: u16 = 24;
 const SIZES: [u32; 6] = [16, 24, 32, 48, 64, 256];
 const DETAIL: u32 = 8;
 
-const MANIFEST_TEXT: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <dependency>
+const MANIFEST_HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3" xmlns:winrtv1="urn:schemas-microsoft-com:winrt.v1" manifestVersion="1.0">
+"#;
+
+const MANIFEST_TAIL: &str = r#"  <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
     </dependentAssembly>
@@ -106,7 +108,10 @@ fn main() {
         resource(&mut file, ICON, id, &image);
     }
     resource(&mut file, GROUP_ICON, 1, &group);
-    resource(&mut file, MANIFEST, 1, MANIFEST_TEXT.as_bytes());
+    let activation = std::env::var("DEP_WINAPPSDK_ACTIVATION").unwrap();
+    println!("cargo:rerun-if-changed={activation}");
+    let manifest = format!("{MANIFEST_HEAD}{}{MANIFEST_TAIL}", std::fs::read_to_string(&activation).unwrap());
+    resource(&mut file, MANIFEST, 1, manifest.as_bytes());
     let out = std::env::var("OUT_DIR").unwrap();
     std::fs::write(Path::new(&out).join("logo.png"), encode(256)).unwrap();
     let path = Path::new(&out).join("focusviewer.res");

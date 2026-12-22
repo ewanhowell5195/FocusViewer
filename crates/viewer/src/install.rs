@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use focusviewer::formats::{FORMATS, Format};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -268,8 +269,9 @@ fn clear_away(file: &Path) -> Result<()> {
     if !file.exists() || std::fs::remove_file(file).is_ok() {
         return Ok(());
     }
+    static MOVED: AtomicU32 = AtomicU32::new(0);
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    let name = format!("{NAME}-{stamp}-{}", file.file_name().unwrap_or_default().to_string_lossy());
+    let name = format!("{NAME}-{stamp}-{}-{}", MOVED.fetch_add(1, Ordering::Relaxed), file.file_name().unwrap_or_default().to_string_lossy());
     std::fs::rename(file, std::env::temp_dir().join(name)).with_context(|| format!("{} is in use and could not be moved", file.display()))
 }
 
@@ -359,13 +361,46 @@ pub fn differs(from: &Path, place: &Place) -> Result<bool> {
     if !is_installed(place)? || std::fs::canonicalize(from).ok() == std::fs::canonicalize(&place.folder).ok() {
         return Ok(false);
     }
-    for name in [PROGRAM, MENU_LIBRARY] {
-        if std::fs::read(from.join(name)).ok() != std::fs::read(place.folder.join(name)).ok() {
+    for name in [PROGRAM, MENU_LIBRARY].into_iter().chain(ui::runtime::FILES.iter().copied()) {
+        if !same(&from.join(name), &place.folder.join(name)) {
             return Ok(true);
         }
     }
     let Some(source) = libraries(from)?.into_iter().next() else { return Ok(true) };
     Ok(!place.folder.join(library_name(&std::fs::read(source)?)).is_file())
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    let (Ok(first), Ok(second)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    first.len() == second.len() && std::fs::read(a).ok() == std::fs::read(b).ok()
+}
+
+fn copy_runtime(from: &Path, place: &Place) -> Result<()> {
+    for name in ui::runtime::FILES {
+        let (source, to) = (from.join(name), place.folder.join(name));
+        if same(&source, &to) {
+            continue;
+        }
+        if let Some(folder) = to.parent() {
+            std::fs::create_dir_all(folder).with_context(|| format!("{} could not be created", folder.display()))?;
+        }
+        clear_away(&to)?;
+        std::fs::copy(&source, &to).with_context(|| format!("{} could not be written", to.display()))?;
+    }
+    Ok(())
+}
+
+fn remove_runtime(place: &Place) -> Result<()> {
+    for name in ui::runtime::FILES {
+        clear_away(&place.folder.join(name))?;
+    }
+    let mut folders: Vec<&Path> = ui::runtime::FILES.iter().flat_map(|name| Path::new(name).ancestors().skip(1)).filter(|folder| !folder.as_os_str().is_empty()).collect();
+    folders.sort_by_key(|folder| std::cmp::Reverse(folder.components().count()));
+    folders.dedup();
+    for folder in folders {
+        let _ = std::fs::remove_dir(place.folder.join(folder));
+    }
+    Ok(())
 }
 
 fn copy_library(from: &Path, place: &Place) -> Result<PathBuf> {
@@ -383,6 +418,7 @@ fn copy_library(from: &Path, place: &Place) -> Result<PathBuf> {
 pub fn install(from: &Path, place: &Place, choices: &Choices) -> Result<Installed> {
     ensure!(from.join(PROGRAM).is_file(), "{PROGRAM} is missing from {}", from.display());
     ensure!(from.join(MENU_LIBRARY).is_file(), "{MENU_LIBRARY} is missing from {}", from.display());
+    ensure!(ui::runtime::is_beside(from), "the WinUI runtime is missing from {}", from.display());
     let source = libraries(from)?.into_iter().next().with_context(|| format!("{LIBRARY} is missing from {}", from.display()))?;
     std::fs::create_dir_all(&place.folder).with_context(|| format!("{} could not be created", place.folder.display()))?;
     let in_place = std::fs::canonicalize(from)? == std::fs::canonicalize(&place.folder)?;
@@ -392,6 +428,7 @@ pub fn install(from: &Path, place: &Place, choices: &Choices) -> Result<Installe
             clear_away(&to)?;
             std::fs::copy(from.join(name), &to).with_context(|| format!("{} could not be written", to.display()))?;
         }
+        copy_runtime(from, place)?;
     }
     let library = match source.file_name() {
         Some(name) if in_place && build_of(&source).is_some() => place.folder.join(name),
@@ -501,6 +538,7 @@ pub fn uninstall(place: &Place) -> Result<()> {
     if place.folder.is_dir() {
         clear_away(&place.folder.join(PROGRAM))?;
         clear_away(&place.folder.join(MENU_LIBRARY))?;
+        remove_runtime(place)?;
         for library in libraries(&place.folder)? {
             remove_library(&library, place)?;
         }
@@ -530,8 +568,10 @@ mod tests {
             let base = std::env::temp_dir().join(format!("focusviewer-test-{name}-{}", std::process::id()));
             let from = base.join("from");
             std::fs::create_dir_all(&from).unwrap();
-            for name in [PROGRAM, LIBRARY, MENU_LIBRARY] {
-                std::fs::write(from.join(name), name).unwrap();
+            for name in [PROGRAM, LIBRARY, MENU_LIBRARY].into_iter().chain(ui::runtime::FILES.iter().copied()) {
+                let file = from.join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, name).unwrap();
             }
             let place = Place { software: software.clone(), folder: base.join("to"), menu: false };
             Self { software, base, from, place }
@@ -971,9 +1011,10 @@ mod tests {
     fn installs_from_its_own_folder() {
         let sandbox = Sandbox::new("inplace");
         let place = &sandbox.place;
-        std::fs::create_dir_all(&place.folder).unwrap();
-        for name in [PROGRAM, LIBRARY, MENU_LIBRARY] {
-            std::fs::write(place.folder.join(name), name).unwrap();
+        for name in [PROGRAM, LIBRARY, MENU_LIBRARY].into_iter().chain(ui::runtime::FILES.iter().copied()) {
+            let file = place.folder.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, name).unwrap();
         }
         install(&place.folder, place, &everything()).unwrap();
         let library = installed_library(place);

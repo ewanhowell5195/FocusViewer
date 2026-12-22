@@ -104,7 +104,9 @@ cargo build --release -p focusviewer-shell -p focusviewer-menu
 cargo build --release -p focusviewer-app --features bundle
 ```
 
-This makes `target\release\focusviewer.exe`. Without `--features bundle`, the exe needs `focusviewer_shell.dll` and `focusviewer_menu.dll` next to it to install.
+This makes `target\release\focusviewer.exe`. Without `--features bundle`, the exe needs `focusviewer_shell.dll`, `focusviewer_menu.dll` and the WinUI runtime files next to it to install, which the build puts in `target\release`.
+
+The build downloads the Windows App SDK packages from NuGet into `target\winappsdk`, and needs the Windows SDK installed for `makepri.exe`.
 
 ## License
 

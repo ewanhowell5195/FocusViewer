@@ -13,7 +13,7 @@ name = "focusviewer"
 path = "src/main.rs"
 
 [features]
-bundle = []
+bundle = ["focusviewer-ui/bundle"]
 
 [dependencies]
 anyhow.workspace = true
@@ -21,6 +21,7 @@ glam.workspace = true
 mimalloc.workspace = true
 serde_json = "1"
 focusviewer.workspace = true
+focusviewer-ui = { path = "../ui" }
 windows-numerics = "0.3"
 
 [build-dependencies]
