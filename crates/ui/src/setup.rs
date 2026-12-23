@@ -25,6 +25,7 @@ pub const NEW_MENU_TEXT: &str = "Preview with FocusViewer in the Windows 11 menu
 pub const NEW_MENU_ADMIN_TEXT: &str = "Preview with FocusViewer in the Windows 11 menu (asks for admin approval)";
 pub const UPDATES_TEXT: &str = "Install new versions automatically";
 pub const UNINSTALL_QUESTION: &str = "Uninstall FocusViewer?";
+pub const UNINSTALL_TEXT: &str = "FocusViewer and its settings are removed, and whatever handled these files before is put back.";
 
 pub const ALL_THUMBNAILS: &str = "all-thumbnails";
 pub const ALL_OPENING: &str = "all-opening";
@@ -80,7 +81,13 @@ pub enum Answer {
     Uninstall,
 }
 
-pub type Outcome = std::result::Result<String, String>;
+#[derive(Clone, Debug, PartialEq)]
+pub struct Done {
+    pub title: String,
+    pub text: String,
+}
+
+pub type Outcome = std::result::Result<Done, String>;
 
 struct Request {
     answer: Answer,
@@ -509,19 +516,15 @@ fn close() -> Result<()> {
     window.Close()
 }
 
-fn dialog(title: Option<&str>, text: Option<&str>, primary: Option<&str>, close_text: &str) -> Result<ContentDialog> {
+fn dialog(title: &str, text: &str, primary: Option<&str>, close_text: &str) -> Result<ContentDialog> {
     let dialog = ContentDialog::new()?;
     let xaml_root = with_ui(|ui| element(&ui.root)?.cast::<UIElement>()?.XamlRoot())?;
     dialog.cast::<UIElement>()?.SetXamlRoot(&xaml_root)?;
     element(&dialog)?.SetStyle(&resource::<Style>("DefaultContentDialogStyle")?)?;
-    if let Some(title) = title {
-        dialog.SetTitle(&PropertyValue::CreateString(title)?)?;
-    }
-    if let Some(text) = text {
-        let block = label(text, None)?;
-        block.SetTextWrapping(TextWrapping::Wrap)?;
-        dialog.cast::<ContentControl>()?.SetContent(&block)?;
-    }
+    dialog.SetTitle(&PropertyValue::CreateString(title)?)?;
+    let block = label(text, None)?;
+    block.SetTextWrapping(TextWrapping::Wrap)?;
+    dialog.cast::<ContentControl>()?.SetContent(&block)?;
     if let Some(primary) = primary {
         dialog.SetPrimaryButtonText(primary)?;
     }
@@ -531,7 +534,7 @@ fn dialog(title: Option<&str>, text: Option<&str>, primary: Option<&str>, close_
 }
 
 fn ask_to_uninstall() -> Result<()> {
-    let question = dialog(Some(UNINSTALL_QUESTION), None, Some("Uninstall"), "Cancel")?;
+    let question = dialog(UNINSTALL_QUESTION, UNINSTALL_TEXT, Some("Uninstall"), "Cancel")?;
     question
         .Closed(|_, closed| {
             if closed.ok().is_ok_and(|closed| closed.Result().is_ok_and(|result| result == ContentDialogResult::Primary)) {
@@ -550,13 +553,10 @@ fn report(outcome: Outcome) -> Result<()> {
         Ok(())
     })?;
     let (title, text) = match &outcome {
-        Ok(text) => match text.split_once("\n\n") {
-            Some((heading, rest)) => (heading, Some(rest)),
-            None => (text.as_str(), None),
-        },
-        Err(text) => ("Setup failed", Some(text.as_str())),
+        Ok(done) => (done.title.as_str(), done.text.as_str()),
+        Err(text) => ("Setup failed", text.as_str()),
     };
-    let message = dialog(Some(title.trim_end_matches('.')), text, None, "OK")?;
+    let message = dialog(title, text, None, "OK")?;
     message.Closed(|_, _| fail_on_error(close()))?.into_token();
     message.ShowAsync()?;
     Ok(())

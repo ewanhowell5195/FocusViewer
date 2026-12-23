@@ -1,7 +1,7 @@
 use crate::install::Choices;
 use anyhow::Result;
 use focusviewer::formats::FORMATS;
-use ui::setup::{Answer, Form, NewMenu, Picked, Row};
+use ui::setup::{Answer, Done, Form, NewMenu, Picked, Row};
 
 pub struct Offer {
     pub installed: bool,
@@ -61,7 +61,7 @@ fn outcome(answer: Answer) -> Outcome {
     }
 }
 
-pub fn ask(choices: &Choices, offer: &Offer, act: impl FnOnce(Outcome) -> Result<String> + Send) -> Result<()> {
+pub fn ask(choices: &Choices, offer: &Offer, act: impl FnOnce(Outcome) -> Result<Done> + Send) -> Result<()> {
     ui::setup::run(form(choices, offer), |answer| act(outcome(answer)).map_err(|error| format!("{error:#}")))?;
     Ok(())
 }

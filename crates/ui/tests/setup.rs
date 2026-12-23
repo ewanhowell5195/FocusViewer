@@ -14,8 +14,12 @@ use windows_core::{BOOL, PCWSTR, PWSTR};
 
 const CHILD: &str = "FOCUSVIEWER_UI_CHILD";
 const ANSWERS: &str = "FOCUSVIEWER_UI_ANSWERS";
-const DONE: &str = "Setup finished.";
 const DONE_TITLE: &str = "Setup finished";
+const DONE_TEXT: &str = "Everything is in place.";
+
+fn done(title: &str, text: &str) -> Outcome {
+    Ok(Done { title: title.into(), text: text.into() })
+}
 const LIMIT: Duration = Duration::from_secs(30);
 
 fn wide(text: &str) -> Vec<u16> {
@@ -90,7 +94,7 @@ struct Session {
 }
 
 fn open(test: &str, form: fn() -> Form) -> Option<Session> {
-    open_with(test, form, Ok(DONE.into()))
+    open_with(test, form, done(DONE_TITLE, DONE_TEXT))
 }
 
 fn open_with(test: &str, form: fn() -> Form, outcome: Outcome) -> Option<Session> {
@@ -434,17 +438,18 @@ fn uninstall_asks_first() {
     session.wait_until("the question closing", || session.named(UNINSTALL_QUESTION).is_none().then_some(()));
     session.invoke(UNINSTALL);
     session.wait_until(UNINSTALL_QUESTION, || session.named(UNINSTALL_QUESTION));
+    assert!(session.named(UNINSTALL_TEXT).is_some(), "the uninstall question has no description");
     session.invoke("PrimaryButton");
     session.dismiss(DONE_TITLE);
     assert_eq!(session.finish(), Some(format!("{:?}", Answer::Uninstall)));
 }
 
 #[test]
-fn a_finished_setup_heads_its_message_with_the_first_sentence() {
-    let Some(session) = open_with("a_finished_setup_heads_its_message_with_the_first_sentence", sample, Ok("FocusViewer is installed.\n\nAdmin access was declined.".into())) else { return };
+fn a_finished_setup_shows_a_heading_and_a_description() {
+    let Some(session) = open("a_finished_setup_shows_a_heading_and_a_description", sample) else { return };
     session.invoke(APPLY);
-    session.wait_until("the heading", || session.named("FocusViewer is installed"));
-    session.dismiss("Admin access was declined.");
+    session.wait_until("the heading", || session.named(DONE_TITLE));
+    session.dismiss(DONE_TEXT);
     assert_eq!(session.finish(), applied(sample_picked()));
 }
 
