@@ -2,5 +2,9 @@
 mod bindings {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
+mod app;
+pub mod island;
+pub mod menu;
+pub mod message;
 pub mod runtime;
 pub mod setup;

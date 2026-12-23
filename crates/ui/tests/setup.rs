@@ -1,26 +1,21 @@
+mod common;
+
+use common::{ANSWERS, CHILD, Child, LIMIT, automation, find_window, launch, press};
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use ui::setup::*;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, NULLREGION};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
-use windows::Win32::System::StationsAndDesktops::{CreateDesktopW, DESKTOP_CONTROL_FLAGS, EnumDesktopWindows, HDESK, SetThreadDesktop};
-use windows::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_RETURN};
-use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetClassNameW, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE, WM_KEYDOWN, WM_KEYUP};
-use windows_core::{BOOL, PCWSTR, PWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW, WM_CLOSE};
 
-const CHILD: &str = "FOCUSVIEWER_UI_CHILD";
-const ANSWERS: &str = "FOCUSVIEWER_UI_ANSWERS";
 const DONE_TITLE: &str = "Setup finished";
 const DONE_TEXT: &str = "Everything is in place.";
 
 fn done(title: &str, text: &str) -> Outcome {
     Ok(Done { title: title.into(), text: text.into() })
 }
-const LIMIT: Duration = Duration::from_secs(30);
 const VERSION: &str = "1.2.3";
 const INSTALLED: &str = "installed the update";
 
@@ -40,23 +35,6 @@ impl Updates for Fake {
         std::fs::write(&self.answers, INSTALLED).unwrap();
         Ok(())
     }
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
-
-fn desktop_name() -> String {
-    format!("FocusViewerUiTests{}", std::process::id())
-}
-
-fn desktop() -> HDESK {
-    static DESKTOP: OnceLock<usize> = OnceLock::new();
-    let handle = *DESKTOP.get_or_init(|| {
-        let name = wide(&desktop_name());
-        unsafe { CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), 0x10000000, None) }.expect("the test desktop could not be made").0 as usize
-    });
-    HDESK(handle as _)
 }
 
 const ROWS: [(&str, &str); 4] = [("glb", "glTF model, binary"), ("obj", "Wavefront OBJ model"), ("json", "Minecraft Java model, blockstate or item definition, or Bedrock geometry"), ("jpm", "OptiFine entity part")];
@@ -86,27 +64,8 @@ fn sample_picked() -> Picked {
     Picked { thumbnails: vec!["glb", "json"], opening: vec!["obj"], classic_menu: false, new_menu: true, updates: true }
 }
 
-struct Child {
-    process: HANDLE,
-    answers: PathBuf,
-}
-
-impl Drop for Child {
-    fn drop(&mut self) {
-        unsafe {
-            if WaitForSingleObject(self.process, 0) != WAIT_OBJECT_0 {
-                let _ = TerminateProcess(self.process, 1);
-            }
-            let _ = CloseHandle(self.process);
-        }
-        let _ = std::fs::remove_file(&self.answers);
-        let _ = std::fs::remove_file(self.answers.with_extension("error"));
-    }
-}
-
 struct Session {
     child: Child,
-    thread: u32,
     automation: IUIAutomation,
     window: HWND,
     root: IUIAutomationElement,
@@ -144,37 +103,14 @@ fn open_updating(test: &str, form: fn() -> Form, outcome: Outcome, latest: Lates
         result.unwrap();
         return None;
     }
-    unsafe { SetThreadDesktop(desktop()) }.expect("the test could not move to its own desktop");
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().unwrap();
-    let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.unwrap();
-    let answers = std::env::temp_dir().join(format!("focusviewer-ui-{test}-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&answers);
-    let _ = std::fs::remove_file(answers.with_extension("error"));
-
-    let program = std::env::current_exe().unwrap();
-    let mut command = wide(&format!("\"{}\" {test} --exact --nocapture --test-threads=1", program.display()));
-    let mut environment: Vec<u16> = Vec::new();
-    for (key, value) in std::env::vars_os().filter(|(key, _)| key != CHILD && key != ANSWERS) {
-        environment.extend(format!("{}={}", key.to_string_lossy(), value.to_string_lossy()).encode_utf16().chain([0]));
-    }
-    environment.extend(format!("{CHILD}={test}").encode_utf16().chain([0]));
-    environment.extend(format!("{ANSWERS}={}", answers.display()).encode_utf16().chain([0, 0]));
-    let mut desktop_name = wide(&desktop_name());
-    let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(desktop_name.as_mut_ptr()), ..Default::default() };
-    let mut info = PROCESS_INFORMATION::default();
-    unsafe { CreateProcessW(PCWSTR::null(), Some(PWSTR(command.as_mut_ptr())), None, None, false, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, Some(environment.as_ptr() as _), PCWSTR::null(), &startup, &mut info) }.unwrap();
-    let _ = unsafe { CloseHandle(info.hThread) };
-    let child = Child { process: info.hProcess, answers: answers.clone() };
-
+    let child = launch(test);
+    let automation = automation();
     let start = Instant::now();
     let window = loop {
-        if let Some(window) = find_window(info.dwProcessId) {
+        if let Some(window) = find_window(child.pid, "WinUIDesktopWin32WindowClass") {
             break window;
         }
-        let mut code = 0;
-        let _ = unsafe { GetExitCodeProcess(child.process, &mut code) };
-        let error = std::fs::read_to_string(answers.with_extension("error")).unwrap_or_default();
-        assert!(code == 259, "the setup process ended early with {code:#x} {error}");
+        child.check();
         assert!(start.elapsed() < LIMIT, "no setup window appeared");
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -185,7 +121,6 @@ fn open_updating(test: &str, form: fn() -> Form, outcome: Outcome, latest: Lates
     }
     let mut first_shown = RECT::default();
     unsafe { GetWindowRect(window, &mut first_shown) }.unwrap();
-    let thread = unsafe { GetWindowThreadProcessId(window, None) };
     let root = loop {
         match unsafe { automation.ElementFromHandle(window) } {
             Ok(root) => break root,
@@ -193,7 +128,7 @@ fn open_updating(test: &str, form: fn() -> Form, outcome: Outcome, latest: Lates
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let session = Session { child, thread, automation, window, root, started_hidden, first_shown };
+    let session = Session { child, automation, window, root, started_hidden, first_shown };
     session.wait(APPLY);
     Some(session)
 }
@@ -201,28 +136,6 @@ fn open_updating(test: &str, form: fn() -> Form, outcome: Outcome, latest: Lates
 fn hidden(window: HWND) -> bool {
     let mut area = RECT::default();
     (unsafe { GetWindowRgnBox(window, &mut area) }) == NULLREGION
-}
-
-fn find_window(pid: u32) -> Option<HWND> {
-    struct Search {
-        pid: u32,
-        found: Option<HWND>,
-    }
-    unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
-        let search = unsafe { &mut *(data.0 as *mut Search) };
-        let mut owner = 0;
-        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
-        let mut class = [0u16; 64];
-        let length = unsafe { GetClassNameW(window, &mut class) } as usize;
-        if owner == search.pid && String::from_utf16_lossy(&class[..length]) == "WinUIDesktopWin32WindowClass" && unsafe { IsWindowVisible(window) }.as_bool() {
-            search.found = Some(window);
-            return false.into();
-        }
-        true.into()
-    }
-    let mut search = Search { pid, found: None };
-    let _ = unsafe { EnumDesktopWindows(Some(desktop()), Some(visit), LPARAM(&mut search as *mut Search as isize)) };
-    search.found
 }
 
 impl Session {
@@ -278,13 +191,7 @@ impl Session {
     }
 
     fn key(&self, key: VIRTUAL_KEY) {
-        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        unsafe { GetGUIThreadInfo(self.thread, &mut info) }.unwrap();
-        let target = if info.hwndFocus.is_invalid() { self.window } else { info.hwndFocus };
-        unsafe {
-            PostMessageW(Some(target), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(1)).unwrap();
-            PostMessageW(Some(target), WM_KEYUP, WPARAM(key.0 as usize), LPARAM(0xc000_0001_u32 as isize)).unwrap();
-        }
+        press(self.window, key);
     }
 
     fn close(&self) {
@@ -297,13 +204,7 @@ impl Session {
     }
 
     fn finish(self) -> Option<String> {
-        let waited = unsafe { WaitForSingleObject(self.child.process, LIMIT.as_millis() as u32) };
-        assert_eq!(waited, WAIT_OBJECT_0, "the setup window did not close");
-        let mut code = 0;
-        unsafe { GetExitCodeProcess(self.child.process, &mut code) }.unwrap();
-        let error = std::fs::read_to_string(self.child.answers.with_extension("error")).unwrap_or_default();
-        assert_eq!(code, 0, "the setup process failed {error}");
-        std::fs::read_to_string(&self.child.answers).ok()
+        self.child.finish()
     }
 }
 

@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON};
-use windows_core::{HRESULT, HSTRING, IInspectable, IUnknown, Interface, Ref, Result, implement, interface};
+use windows_core::{HRESULT, IInspectable, IUnknown, Interface, Result, interface};
 
 #[interface("EECDBF0E-BAE9-4CB6-A68E-9598E1CB57BB")]
 unsafe trait IWindowNative: IUnknown {
@@ -30,6 +30,7 @@ pub const CHECK_UPDATES_TEXT: &str = "Check for updates";
 pub const UP_TO_DATE: &str = "FocusViewer is up to date";
 pub const CHECK_FAILED: &str = "Update check failed";
 pub const UPDATE_FAILED: &str = "Update failed";
+pub const FAILED: &str = "Setup failed";
 pub const UPDATED: &str = "FocusViewer is updated";
 
 pub const ALL_THUMBNAILS: &str = "all-thumbnails";
@@ -211,7 +212,7 @@ where
             }
         });
         PENDING.set(Some((form, requests)));
-        let started = Application::Start(&ApplicationInitializationCallback::new(|_| match XamlControlsXamlMetaDataProvider::new().and_then(|provider| Application::compose(App { provider })) {
+        let started = Application::Start(&ApplicationInitializationCallback::new(|_| match crate::app::compose(|| fail_on_error(launch())) {
             Ok(app) => APP.set(Some(app)),
             Err(error) => FAILURE.set(Some(error)),
         }));
@@ -223,32 +224,6 @@ where
     })
 }
 
-#[implement(IApplicationOverrides, IXamlMetadataProvider, Compose = true)]
-struct App {
-    provider: XamlControlsXamlMetaDataProvider,
-}
-
-impl IApplicationOverrides_Impl for App_Impl {
-    fn OnLaunched(&self, _: Ref<LaunchActivatedEventArgs>) -> Result<()> {
-        fail_on_error(launch());
-        Ok(())
-    }
-}
-
-impl IXamlMetadataProvider_Impl for App_Impl {
-    fn GetXamlType(&self, r#type: &TypeName) -> Result<IXamlType> {
-        self.provider.GetXamlType(r#type)
-    }
-
-    fn GetXamlTypeByFullName(&self, name: &HSTRING) -> Result<IXamlType> {
-        self.provider.GetXamlTypeByFullName(&name.to_string_lossy())
-    }
-
-    fn GetXmlnsDefinitions(&self) -> Result<windows_core::Array<XmlnsDefinition>> {
-        self.provider.GetXmlnsDefinitions()
-    }
-}
-
 fn fail_on_error(result: Result<()>) {
     if let Err(error) = result {
         FAILURE.set(Some(error));
@@ -258,32 +233,32 @@ fn fail_on_error(result: Result<()>) {
     }
 }
 
-fn resource<T: Interface>(key: &str) -> Result<T> {
+pub(crate) fn resource<T: Interface>(key: &str) -> Result<T> {
     let resources: IMap<IInspectable, IInspectable> = Application::Current()?.Resources()?.cast()?;
     resources.Lookup(&PropertyValue::CreateString(key)?)?.cast()
 }
 
-fn element(item: &impl Interface) -> Result<FrameworkElement> {
+pub(crate) fn element(item: &impl Interface) -> Result<FrameworkElement> {
     item.cast()
 }
 
-fn add(panel: &impl Interface, child: &impl Interface) -> Result<()> {
+pub(crate) fn add(panel: &impl Interface, child: &impl Interface) -> Result<()> {
     let children: IVector<UIElement> = panel.cast::<Panel>()?.Children()?.cast()?;
     children.Append(&child.cast::<UIElement>()?)
 }
 
-fn place(grid: &Grid, item: &impl Interface, row: i32, column: i32) -> Result<()> {
+pub(crate) fn place(grid: &Grid, item: &impl Interface, row: i32, column: i32) -> Result<()> {
     let item = element(item)?;
     Grid::SetRow(&item, row)?;
     Grid::SetColumn(&item, column)?;
     add(grid, &item)
 }
 
-fn edges(left: f64, top: f64, right: f64, bottom: f64) -> Thickness {
+pub(crate) fn edges(left: f64, top: f64, right: f64, bottom: f64) -> Thickness {
     Thickness { left, top, right, bottom }
 }
 
-fn label(value: &str, style: Option<&str>) -> Result<TextBlock> {
+pub(crate) fn label(value: &str, style: Option<&str>) -> Result<TextBlock> {
     let block = TextBlock::new()?;
     block.SetText(value)?;
     let frame = element(&block)?;
@@ -307,7 +282,7 @@ fn check_box(id: &str, content: Option<&TextBlock>, on: bool) -> Result<CheckBox
     Ok(check)
 }
 
-fn button(id: &str, text: &str, key: Option<VirtualKey>) -> Result<Button> {
+pub(crate) fn button(id: &str, text: &str, key: Option<VirtualKey>) -> Result<Button> {
     let button = Button::new()?;
     let frame = element(&button)?;
     frame.SetName(id)?;
@@ -323,7 +298,7 @@ fn button(id: &str, text: &str, key: Option<VirtualKey>) -> Result<Button> {
     Ok(button)
 }
 
-fn columns(grid: &Grid, count: usize, star: Option<usize>) -> Result<()> {
+pub(crate) fn columns(grid: &Grid, count: usize, star: Option<usize>) -> Result<()> {
     let definitions: IVector<ColumnDefinition> = grid.ColumnDefinitions()?.cast()?;
     for index in 0..count {
         let column = ColumnDefinition::new()?;
@@ -334,7 +309,7 @@ fn columns(grid: &Grid, count: usize, star: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-fn rows(grid: &Grid, count: usize, star: Option<usize>) -> Result<()> {
+pub(crate) fn rows(grid: &Grid, count: usize, star: Option<usize>) -> Result<()> {
     let definitions: IVector<RowDefinition> = grid.RowDefinitions()?.cast()?;
     for index in 0..count {
         let row = RowDefinition::new()?;
@@ -391,14 +366,37 @@ fn table(form: &Form) -> Result<(Grid, Column, Column)> {
     Ok((grid, Column { header: thumbnails_header, boxes: thumbnails }, Column { header: opening_header, boxes: opening }))
 }
 
+pub(crate) fn dress(window: &Window, title: &str, icon: Option<u16>) -> Result<AppWindow> {
+    window.SetTitle(title)?;
+    if let Some(icon) = icon {
+        set_icon(window, icon)?;
+    }
+    let window: IWindow2 = window.cast()?;
+    window.SetSystemBackdrop(&MicaBackdrop::new()?)?;
+    let app_window = window.AppWindow()?;
+    app_window.cast::<IAppWindow>()?.TitleBar()?.cast::<IAppWindowTitleBar3>()?.SetPreferredTheme(TitleBarTheme::UseDefaultAppMode)?;
+    if let Ok(presenter) = app_window.Presenter()?.cast::<OverlappedPresenter>() {
+        presenter.SetIsMaximizable(false)?;
+        presenter.SetIsResizable(false)?;
+    }
+    Ok(app_window)
+}
+
+pub(crate) fn footer(bar: &Grid) -> Result<Border> {
+    let footer = Border::new()?;
+    footer.SetBackground(&resource::<Brush>("LayerFillColorDefaultBrush")?)?;
+    footer.SetBorderBrush(&resource::<Brush>("CardStrokeColorDefaultBrush")?)?;
+    footer.SetBorderThickness(edges(0.0, 1.0, 0.0, 0.0))?;
+    footer.SetPadding(edges(24.0, 16.0, 24.0, 16.0))?;
+    footer.SetChild(bar)?;
+    Ok(footer)
+}
+
 fn launch() -> Result<()> {
     Application::Current()?.SetResources(&XamlControlsResources::new()?)?;
     let (form, requests) = PENDING.take().expect("the setup form is set before the app starts");
     let window = Window::new()?;
-    window.SetTitle(TITLE)?;
-    if let Some(icon) = form.icon {
-        set_icon(&window, icon)?;
-    }
+    let app_window = dress(&window, TITLE, form.icon)?;
 
     let body = StackPanel::new()?;
     body.SetPadding(edges(24.0, 16.0, 24.0, 24.0))?;
@@ -434,11 +432,6 @@ fn launch() -> Result<()> {
     let scroll = ScrollViewer::new()?;
     scroll.cast::<ContentControl>()?.SetContent(&body)?;
 
-    let footer = Border::new()?;
-    footer.SetBackground(&resource::<Brush>("LayerFillColorDefaultBrush")?)?;
-    footer.SetBorderBrush(&resource::<Brush>("CardStrokeColorDefaultBrush")?)?;
-    footer.SetBorderThickness(edges(0.0, 1.0, 0.0, 0.0))?;
-    footer.SetPadding(edges(24.0, 16.0, 24.0, 16.0))?;
     let bar = Grid::new()?;
     bar.SetColumnSpacing(8.0)?;
     columns(&bar, 5, Some(1))?;
@@ -465,20 +458,13 @@ fn launch() -> Result<()> {
     place(&bar, &apply, 0, 3)?;
     let cancel = button(CANCEL, "Cancel", Some(VirtualKey::Escape))?;
     place(&bar, &cancel, 0, 4)?;
-    footer.SetChild(&bar)?;
+    let footer = footer(&bar)?;
 
     let root = Grid::new()?;
     rows(&root, 2, Some(0))?;
     place(&root, &scroll, 0, 0)?;
     place(&root, &footer, 1, 0)?;
     window.SetContent(&root)?;
-    window.cast::<IWindow2>()?.SetSystemBackdrop(&MicaBackdrop::new()?)?;
-    let app_window = window.cast::<IWindow2>()?.AppWindow()?;
-    app_window.cast::<IAppWindow>()?.TitleBar()?.cast::<IAppWindowTitleBar3>()?.SetPreferredTheme(TitleBarTheme::UseDefaultAppMode)?;
-    if let Ok(presenter) = app_window.Presenter()?.cast::<OverlappedPresenter>() {
-        presenter.SetIsMaximizable(false)?;
-        presenter.SetIsResizable(false)?;
-    }
     let area = DisplayArea::GetFromWindowId(app_window.Id()?, DisplayAreaFallback::Nearest)?.WorkArea()?;
     hide(&window, true)?;
 
@@ -669,7 +655,7 @@ fn report(outcome: Outcome) -> Result<()> {
     })?;
     let (title, text) = match &outcome {
         Ok(done) => (done.title.as_str(), done.text.as_str()),
-        Err(text) => ("Setup failed", text.as_str()),
+        Err(text) => (FAILED, text.as_str()),
     };
     let message = dialog(title, text, None, "OK")?;
     message.Closed(|_, _| fail_on_error(close()))?.into_token();
@@ -689,7 +675,13 @@ fn fit() -> Result<()> {
         wanted.height += size.height;
     }
     let app_window = window.cast::<IWindow2>()?.AppWindow()?;
-    let area = with_ui(|ui| Ok(ui.area))?;
+    let (area, apply) = with_ui(|ui| Ok((ui.area, ui.apply.clone())))?;
+    let frame = resize(&app_window, wanted, scale, area)?;
+    app_window.Move(PointInt32 { x: area.x + (area.width - frame.width) / 2, y: area.y + (area.height - frame.height) / 2 })?;
+    reveal(&window, &apply)
+}
+
+pub(crate) fn resize(app_window: &AppWindow, wanted: Size, scale: f64, area: RectInt32) -> Result<SizeInt32> {
     let frame = app_window.Size()?;
     let resizable: IAppWindow2 = app_window.cast()?;
     let client = resizable.ClientSize()?;
@@ -697,31 +689,29 @@ fn fit() -> Result<()> {
     let width = ((wanted.width as f64 * scale).ceil() as i32).min(area.width - extra_width);
     let height = ((wanted.height as f64 * scale).ceil() as i32).min(area.height * 9 / 10 - extra_height);
     resizable.ResizeClient(SizeInt32 { width, height })?;
-    let frame = app_window.Size()?;
-    app_window.Move(PointInt32 { x: area.x + (area.width - frame.width) / 2, y: area.y + (area.height - frame.height) / 2 })?;
+    app_window.Size()
+}
+
+pub(crate) fn reveal(window: &Window, focus: &Button) -> Result<()> {
+    let (window, focus) = (window.clone(), focus.clone());
     let frames = AtomicU32::new(0);
     let revoker = CompositionTarget::Rendering(move |_, _| {
         if frames.fetch_add(1, Ordering::Relaxed) == 1 {
             RENDERING.take();
-            fail_on_error(show(&window));
+            fail_on_error(hide(&window, false).and_then(|()| focus.cast::<UIElement>()?.Focus(FocusState::Programmatic).map(|_| ())));
         }
     })?;
     RENDERING.set(Some(revoker));
     Ok(())
 }
 
-fn show(window: &Window) -> Result<()> {
-    hide(window, false)?;
-    with_ui(|ui| ui.apply.cast::<UIElement>()?.Focus(FocusState::Programmatic).map(|_| ()))
-}
-
-fn handle(window: &Window) -> Result<HWND> {
+pub(crate) fn handle(window: &Window) -> Result<HWND> {
     let mut handle = HWND::default();
     unsafe { window.cast::<IWindowNative>()?.window_handle(&mut handle).ok()? };
     Ok(handle)
 }
 
-fn hide(window: &Window, hidden: bool) -> Result<()> {
+pub(crate) fn hide(window: &Window, hidden: bool) -> Result<()> {
     let handle = handle(window)?;
     let region = hidden.then(|| unsafe { CreateRectRgn(0, 0, 0, 0) });
     if unsafe { SetWindowRgn(handle, region, true) } == 0 {

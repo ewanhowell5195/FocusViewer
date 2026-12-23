@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+use ui::menu::{self as flyout, Mark};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
@@ -300,7 +301,8 @@ mod outside {
     use std::cell::{Cell, RefCell};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, EndMenu, HMENU, MSG, MSGF_MENU, MenuItemFromPoint, SetWindowsHookExW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, UnhookWindowsHookEx, WH_MSGFILTER, WM_LBUTTONUP};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, DestroyMenu, EndMenu, HMENU, MSG, MSGF_MENU, MenuItemFromPoint, SetWindowsHookExW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, UnhookWindowsHookEx, WH_MSGFILTER, WM_LBUTTONUP};
 
     pub use crate::system::{ask_for_model, copy_image};
 
@@ -322,36 +324,8 @@ mod outside {
     }
 
     pub fn confirm_update(window: HWND, version: &str) -> Result<bool> {
-        use anyhow::Context;
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        use windows::Win32::UI::Controls::{TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON, TDF_POSITION_RELATIVE_TO_WINDOW};
-        type TaskDialogIndirect = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut windows::core::BOOL) -> windows::core::HRESULT;
-        const UPDATE: i32 = 100;
-        let heading = crate::system::wide(ui::setup::available_title(version));
-        let text = crate::system::wide(ui::setup::available_text(env!("CARGO_PKG_VERSION"), version));
-        let label = crate::system::wide("Update");
-        let buttons = [TASKDIALOG_BUTTON { nButtonID: UPDATE, pszButtonText: windows::core::PCWSTR(label.as_ptr()) }];
-        let config = TASKDIALOGCONFIG {
-            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-            hwndParent: window,
-            dwFlags: TDF_POSITION_RELATIVE_TO_WINDOW,
-            dwCommonButtons: TDCBF_CANCEL_BUTTON,
-            pszWindowTitle: windows::core::w!("FocusViewer"),
-            pszMainInstruction: windows::core::PCWSTR(heading.as_ptr()),
-            pszContent: windows::core::PCWSTR(text.as_ptr()),
-            cButtons: buttons.len() as u32,
-            pButtons: buttons.as_ptr(),
-            nDefaultButton: UPDATE,
-            ..Default::default()
-        };
-        let mut pressed = 0;
-        // Looked up at run time: the shell DLL also links this code and loads where only comctl32 version 5, which lacks it, is active.
-        let task_dialog: TaskDialogIndirect = unsafe {
-            let comctl = LoadLibraryW(windows::core::w!("comctl32.dll"))?;
-            std::mem::transmute(GetProcAddress(comctl, windows::core::s!("TaskDialogIndirect")).context("comctl32 version 6 is not loaded")?)
-        };
-        unsafe { task_dialog(&config, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut()) }.ok()?;
-        Ok(pressed == UPDATE)
+        let message = || ui::message::Message { heading: ui::setup::available_title(version), text: ui::setup::available_text(env!("CARGO_PKG_VERSION"), version), primary: Some("Update".into()), close: "Cancel".into() };
+        Ok(ui::message::ask(Some(window.0), Some(1), message)?)
     }
 
     pub fn install_update(release: &crate::update::Release) -> Result<()> {
@@ -367,14 +341,25 @@ mod outside {
         static CLICKED: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
-    pub fn track(menu: HMENU, toggles: Vec<(i32, usize)>, window: HWND, place: POINT) -> Result<usize> {
+    // prevhost.exe hosts the preview pane without registering the WinUI classes, and a downloaded exe has no runtime beside it.
+    pub fn track(window: HWND, at: (i32, i32), entries: &[ui::menu::Entry], dark: bool, embedded: bool) -> Result<usize> {
+        if !embedded && ui::runtime::ready() {
+            return Ok(ui::menu::show(window.0, at, entries, dark)?);
+        }
+        let (menu, toggles) = super::classic_menu(entries)?;
+        let mut place = POINT { x: at.0, y: at.1 };
+        let _ = unsafe { ClientToScreen(window, &mut place) };
         TOGGLES.set((menu, toggles));
         CLICKED.set(None);
-        let hook = unsafe { SetWindowsHookExW(WH_MSGFILTER, Some(filter), None, GetCurrentThreadId()) }?;
-        let chosen = unsafe { TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, place.x, place.y, None, window, None) }.0 as usize;
-        unsafe { UnhookWindowsHookEx(hook) }?;
+        let hook = unsafe { SetWindowsHookExW(WH_MSGFILTER, Some(filter), None, GetCurrentThreadId()) };
+        let chosen = hook.map(|hook| {
+            let chosen = unsafe { TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, place.x, place.y, None, window, None) }.0 as usize;
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+            chosen
+        });
         TOGGLES.set((HMENU::default(), Vec::new()));
-        Ok(CLICKED.take().unwrap_or(chosen))
+        unsafe { DestroyMenu(menu)? };
+        Ok(CLICKED.take().unwrap_or(chosen?))
     }
 
     unsafe extern "system" fn filter(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1226,74 +1211,101 @@ fn toggle_fullscreen(cell: &RefCell<Viewer>, window: HWND) {
     }
 }
 
-fn check_mark(checked: bool) -> MENU_ITEM_FLAGS {
-    if checked { MF_CHECKED } else { MF_UNCHECKED }
+fn choices<T: PartialEq>(options: &[(T, &str)], current: T, first: usize) -> Vec<flyout::Entry> {
+    options.iter().enumerate().map(|(item, (value, label))| flyout::Entry::Command { id: first + item, label: label.to_string(), shortcut: String::new(), mark: Mark::Radio(*value == current), enabled: true }).collect()
 }
 
-fn submenu<T: PartialEq>(options: &[(T, &str)], current: T, first: usize) -> Result<HMENU> {
-    let menu = unsafe { CreatePopupMenu()? };
-    for (item, (value, label)) in options.iter().enumerate() {
-        let label = system::wide(*label);
-        unsafe { AppendMenuW(menu, MF_STRING | check_mark(*value == current), first + item, PCWSTR(label.as_ptr()))? };
-    }
-    Ok(menu)
-}
-
-fn material_menu(grid: bool, grid_id: usize, names: &[String], hidden: &BTreeSet<String>) -> Result<HMENU> {
-    let menu = unsafe { CreatePopupMenu()? };
-    let label = system::wide("Grid view\tM");
-    unsafe { AppendMenuW(menu, MF_STRING | check_mark(grid), grid_id, PCWSTR(label.as_ptr()))? };
+fn material_choices(grid: bool, grid_id: usize, names: &[String], hidden: &BTreeSet<String>) -> Vec<flyout::Entry> {
+    let mut entries = vec![flyout::Entry::Command { id: grid_id, label: "Grid view".into(), shortcut: "M".into(), mark: Mark::Check(grid), enabled: true }];
     if !names.is_empty() {
-        unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None)? };
+        entries.push(flyout::Entry::Separator);
     }
-    for (item, name) in names.iter().enumerate() {
-        let label = system::wide(name.replace('&', "&&"));
-        unsafe { AppendMenuW(menu, MF_STRING | check_mark(!hidden.contains(name)), MATERIAL_ITEMS + item, PCWSTR(label.as_ptr()))? };
+    entries.extend(names.iter().enumerate().map(|(item, name)| flyout::Entry::Command { id: MATERIAL_ITEMS + item, label: name.clone(), shortcut: String::new(), mark: Mark::Check(!hidden.contains(name)), enabled: true }));
+    entries
+}
+
+fn checkable(command: Command) -> bool {
+    matches!(command, Command::Play | Command::Floor | Command::Wireframe | Command::Invert | Command::Materials | Command::Background | Command::Info | Command::Fullscreen)
+}
+
+fn menu_entries(viewer: &Viewer) -> Vec<flyout::Entry> {
+    let group = |index: usize| ENTRIES[..=index].iter().filter(|entry| entry.starts_group).count();
+    let names = viewer.shown.as_ref().map_or(&[][..], |shown| &shown.names[..]);
+    let mut entries = Vec::new();
+    let mut previous = None;
+    for (index, entry) in ENTRIES.iter().enumerate().filter(|(_, entry)| entry.in_menu && !(entry.window_only && viewer.embedded) && viewer.offers(entry.command)) {
+        if previous.is_some_and(|previous| previous != group(index)) {
+            entries.push(flyout::Entry::Separator);
+        }
+        previous = Some(group(index));
+        let (label, shortcut) = (entry.label.to_string(), entry.shortcut.to_string());
+        entries.push(match entry.command {
+            Command::Wider => flyout::Entry::Submenu { toggle: None, label, shortcut, entries: choices(&FIELDS, viewer.camera.fov, FIELD_ITEMS) },
+            Command::Wireframe => flyout::Entry::Submenu { toggle: Some(WIRE_TOGGLE), label, shortcut, entries: choices(&WIRES, viewer.wireframe, WIRE_ITEMS) },
+            Command::Materials => flyout::Entry::Submenu { toggle: Some(index + 1), label, shortcut, entries: material_choices(viewer.materials, index + 1, names, &viewer.hidden) },
+            command => {
+                let mark = if checkable(command) { Mark::Check(viewer.checked(command)) } else { Mark::Plain };
+                flyout::Entry::Command { id: index + 1, label, shortcut, mark, enabled: true }
+            }
+        });
     }
-    Ok(menu)
+    entries
+}
+
+fn classic_text(label: &str, shortcut: &str) -> Vec<u16> {
+    let label = label.replace('&', "&&");
+    system::wide(if shortcut.is_empty() { label } else { format!("{label}\t{shortcut}") })
+}
+
+fn classic_menu(entries: &[flyout::Entry]) -> Result<(HMENU, Vec<(i32, usize)>)> {
+    let menu = unsafe { CreatePopupMenu()? };
+    let mut toggles = Vec::new();
+    for (position, entry) in entries.iter().enumerate() {
+        match entry {
+            flyout::Entry::Separator => unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None)? },
+            flyout::Entry::Command { id, label, shortcut, mark, enabled } => {
+                let checked = matches!(mark, Mark::Check(true) | Mark::Radio(true));
+                let text = classic_text(label, shortcut);
+                let state = if checked { MF_CHECKED } else { MF_UNCHECKED } | if *enabled { MF_ENABLED } else { MF_GRAYED };
+                unsafe { AppendMenuW(menu, MF_STRING | state, *id, PCWSTR(text.as_ptr()))? };
+            }
+            flyout::Entry::Submenu { toggle, label, shortcut, entries } => {
+                if let Some(id) = toggle {
+                    toggles.push((position as i32, *id));
+                }
+                let text = classic_text(label, shortcut);
+                unsafe { AppendMenuW(menu, MF_POPUP, classic_menu(entries)?.0.0 as usize, PCWSTR(text.as_ptr()))? };
+            }
+        }
+    }
+    Ok((menu, toggles))
+}
+
+pub(crate) fn text_menu(text: HWND, at: (i32, i32), entries: &[flyout::Entry]) -> usize {
+    let Some(cell) = unsafe { GetParent(text) }.ok().and_then(|window| unsafe { cell_of(window) }) else { return 0 };
+    let (window, dark, embedded) = {
+        let viewer = cell.borrow();
+        (viewer.window, viewer.dark, viewer.embedded)
+    };
+    let mut place = POINT { x: at.0, y: at.1 };
+    let _ = unsafe { ScreenToClient(window, &mut place) };
+    outside::track(window, (place.x, place.y), entries, dark, embedded).unwrap_or_else(|error| {
+        cell.borrow_mut().fail("The menu could not be opened.", error);
+        0
+    })
 }
 
 fn show_menu(cell: &RefCell<Viewer>, at: (i32, i32)) -> Result<()> {
-    let (window, items, wireframe, fov, grid, names, hidden) = {
+    let (window, entries, names, dark, embedded) = {
         let viewer = cell.borrow();
-        let group = |index: usize| ENTRIES[..=index].iter().filter(|entry| entry.starts_group).count();
-        let items: Vec<(usize, bool, usize)> = ENTRIES.iter().enumerate().filter(|(_, entry)| entry.in_menu && !(entry.window_only && viewer.embedded) && viewer.offers(entry.command)).map(|(index, entry)| (index, viewer.checked(entry.command), group(index))).collect();
         let names = viewer.shown.as_ref().map(|shown| shown.names.clone()).unwrap_or_default();
-        (viewer.window, items, viewer.wireframe, viewer.camera.fov, viewer.materials, names, viewer.hidden.clone())
+        (viewer.window, menu_entries(&viewer), names, viewer.dark, viewer.embedded)
     };
-    let mut place = POINT { x: at.0, y: at.1 };
-    let chosen = unsafe {
-        let menu = CreatePopupMenu()?;
-        let mut previous = None;
-        let mut position = 0;
-        let mut toggles = Vec::new();
-        for (index, checked, group) in items {
-            let entry = &ENTRIES[index];
-            if previous.is_some_and(|previous| previous != group) {
-                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-                position += 1;
-            }
-            previous = Some(group);
-            position += 1;
-            let text = system::wide(format!("{}\t{}", entry.label, entry.shortcut));
-            match entry.command {
-                Command::Wider => AppendMenuW(menu, MF_POPUP, submenu(&FIELDS, fov, FIELD_ITEMS)?.0 as usize, PCWSTR(text.as_ptr()))?,
-                Command::Wireframe => {
-                    toggles.push((position - 1, WIRE_TOGGLE));
-                    AppendMenuW(menu, MF_POPUP, submenu(&WIRES, wireframe, WIRE_ITEMS)?.0 as usize, PCWSTR(text.as_ptr()))?;
-                }
-                Command::Materials => {
-                    toggles.push((position - 1, index + 1));
-                    AppendMenuW(menu, MF_POPUP, material_menu(grid, index + 1, &names, &hidden)?.0 as usize, PCWSTR(text.as_ptr()))?;
-                }
-                _ => AppendMenuW(menu, MF_STRING | check_mark(checked), index + 1, PCWSTR(text.as_ptr()))?,
-            }
-        }
-        let _ = ClientToScreen(window, &mut place);
-        let chosen = outside::track(menu, toggles, window, place);
-        DestroyMenu(menu)?;
-        chosen?
-    };
+    cell.borrow_mut().in_menu = true;
+    let chosen = outside::track(window, at, &entries, dark, embedded);
+    cell.borrow_mut().in_menu = false;
+    let _ = unsafe { InvalidateRect(Some(window), None, false) };
+    let chosen = chosen?;
     if chosen == WIRE_TOGGLE {
         let mut viewer = cell.borrow_mut();
         let toggled = match viewer.wireframe {
@@ -1314,7 +1326,11 @@ fn show_menu(cell: &RefCell<Viewer>, at: (i32, i32)) -> Result<()> {
 }
 
 fn offer_update(cell: &RefCell<Viewer>, window: HWND, release: update::Release) {
-    match outside::confirm_update(window, &release.version) {
+    cell.borrow_mut().in_menu = true;
+    let answer = outside::confirm_update(window, &release.version);
+    cell.borrow_mut().in_menu = false;
+    let _ = unsafe { InvalidateRect(Some(window), None, false) };
+    match answer {
         Ok(true) => cell.borrow().fetch(move || {
             let installed = outside::install_update(&release);
             Arrival::Updated(installed.map(|()| release.version))
@@ -1426,6 +1442,7 @@ fn handle(cell: &RefCell<Viewer>, window: HWND, message: u32, wparam: WPARAM, lp
             }
         }
         WM_DESTROY => {
+            ui::island::forget(window.0);
             let mut viewer = cell.try_borrow_mut().ok()?;
             if !viewer.embedded {
                 unsafe { PostQuitMessage(0) };
@@ -1471,7 +1488,7 @@ mod tests {
         use std::cell::{Cell, RefCell};
         use std::ffi::OsString;
         use std::path::PathBuf;
-        use windows::Win32::Foundation::{HWND, POINT};
+        use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::*;
         use windows::core::PWSTR;
 
@@ -1480,6 +1497,7 @@ mod tests {
             pub text: String,
             pub id: usize,
             pub checked: bool,
+            pub enabled: bool,
             pub separator: bool,
             pub sub: Vec<Item>,
         }
@@ -1546,8 +1564,10 @@ mod tests {
             Ok(())
         }
 
-        pub fn track(menu: HMENU, _: Vec<(i32, usize)>, _: HWND, _: POINT) -> anyhow::Result<usize> {
+        pub fn track(_: HWND, _: (i32, i32), entries: &[ui::menu::Entry], _: bool, _: bool) -> anyhow::Result<usize> {
+            let (menu, _) = super::super::classic_menu(entries)?;
             MENUS.with_borrow_mut(|menus| menus.push(read(menu)));
+            unsafe { DestroyMenu(menu)? };
             Ok(ANSWER.replace(0))
         }
 
@@ -1580,6 +1600,7 @@ mod tests {
                         text: String::from_utf16_lossy(&text[..info.cch as usize]),
                         id: info.wID as usize,
                         checked: info.fState.0 & MFS_CHECKED.0 != 0,
+                        enabled: info.fState.0 & MFS_GRAYED.0 == 0,
                         separator: info.fType.0 & MFT_SEPARATOR.0 != 0,
                         sub: if info.hSubMenu.is_invalid() { Vec::new() } else { read(info.hSubMenu) },
                     }
@@ -2718,6 +2739,16 @@ mod tests {
             assert_eq!(text.selected(), "\"name\"");
             send(WM_LBUTTONUP, text.place_of(1, 4), 0);
             unsafe { SendMessageW(text.window, WM_PAINT, None, None) };
+            let menu = |answer: usize| {
+                ANSWER.set(answer);
+                unsafe { SendMessageW(text.window, WM_CONTEXTMENU, None, Some(LPARAM(spot((300, 300))))) };
+                MENUS.with_borrow(|menus| menus.last().unwrap().iter().map(|item| (item.text.clone(), item.enabled)).collect::<Vec<_>>())
+            };
+            assert_eq!(menu(2), [("Copy\tCtrl+C".to_string(), true), ("Select all\tCtrl+A".to_string(), true)]);
+            assert!(text.selected().starts_with("{") && text.selected().ends_with("}"));
+            send(WM_LBUTTONDOWN, text.place_of(1, 4), 1);
+            send(WM_LBUTTONUP, text.place_of(1, 4), 0);
+            assert!(!menu(0)[0].1, "there is nothing to copy without a selection");
         }
         test.key(VK_B);
         assert!(test.viewer().text.is_some());

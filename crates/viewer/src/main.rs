@@ -9,7 +9,8 @@ use viewer::package;
 use viewer::setup::{self, Offer, Outcome, SETUP};
 use viewer::thumbnails::{SERVE, serve};
 use viewer::update::UPDATE;
-use ui::setup::Done;
+use ui::message::Message;
+use ui::setup::{Done, FAILED as SETUP_FAILED};
 use viewer::{Source, Viewer, system};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -19,24 +20,52 @@ use windows::core::{PCWSTR, w};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-fn tell(text: &str, icon: MESSAGEBOX_STYLE) {
-    let text = system::wide(text);
-    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("FocusViewer"), icon) };
+fn tell_after(work: impl FnOnce() -> (Done, bool)) -> bool {
+    let mut work = Some(work);
+    let mut told = None;
+    let shown = if ui::runtime::ready() {
+        ui::message::ask(None, Some(1), || {
+            let (done, _) = told.insert(work.take().expect("a message is only made once")());
+            Message { heading: done.title.clone(), text: done.text.clone(), primary: None, close: "OK".into() }
+        })
+        .map(drop)
+        .map_err(|error| format!("\n\nThe usual message window could not be shown: {error}"))
+    } else {
+        Err(String::new())
+    };
+    let (done, good) = told.unwrap_or_else(|| work.take().expect("the message was never made")());
+    if let Err(why) = shown {
+        let text = system::wide(format!("{}\n\n{}{why}", done.title, done.text));
+        unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("FocusViewer"), if good { MB_ICONINFORMATION } else { MB_ICONERROR }) };
+    }
+    good
 }
 
 fn has_terminal() -> bool {
     unsafe { GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|handle| !handle.is_invalid()) || AttachConsole(ATTACH_PARENT_PROCESS).is_ok() }
 }
 
-fn report(result: Result<()>, done: &str) {
-    match (result, has_terminal()) {
-        (Ok(()), true) => println!("\n{done}"),
-        (Ok(()), false) => tell(done, MB_ICONINFORMATION),
-        (Err(error), terminal) => {
-            if terminal { eprintln!("\n{error:#}") } else { tell(&format!("{error:#}"), MB_ICONERROR) }
-            std::process::exit(1);
+fn report(failed: &str, work: impl FnOnce() -> Result<Done>) {
+    let good = if has_terminal() {
+        let result = work();
+        match &result {
+            Ok(done) => println!("\n{}.\n\n{}", done.title, done.text),
+            Err(error) => eprintln!("\n{error:#}"),
         }
+        result.is_ok()
+    } else {
+        tell_after(|| match work() {
+            Ok(done) => (done, true),
+            Err(error) => (Done { title: failed.into(), text: format!("{error:#}") }, false),
+        })
+    };
+    if !good {
+        std::process::exit(1);
     }
+}
+
+fn uninstalled() -> Done {
+    Done { title: "FocusViewer is uninstalled".into(), text: "Whatever made your thumbnails before has been put back.".into() }
 }
 
 fn view(path: Option<OsString>) -> Result<()> {
@@ -47,6 +76,9 @@ fn view(path: Option<OsString>) -> Result<()> {
     }
     let mut message = MSG::default();
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+        if ui::island::pre_translate(&message as *const MSG as *const std::ffi::c_void) {
+            continue;
+        }
         unsafe {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
@@ -153,7 +185,7 @@ fn set_up_in(from: &Path, place: &Place, interactive: bool) -> Result<Option<Set
             Outcome::Apply(chosen) => apply(from, place, &current, update, &chosen)?,
             Outcome::Uninstall => {
                 uninstall(place)?;
-                SetUp { done: Done { title: "FocusViewer is uninstalled".into(), text: "Whatever made your thumbnails before has been put back.".into() }, open_defaults: false, shown: false }
+                SetUp { done: uninstalled(), open_defaults: false, shown: false }
             }
         };
         let done = set_up.done.clone();
@@ -167,14 +199,14 @@ fn finish_setup(interactive: bool) {
     match set_up(interactive) {
         Ok(Some(set_up)) => {
             if !set_up.shown {
-                report(Ok(()), &format!("{}.\n\n{}", set_up.done.title, set_up.done.text));
+                report(SETUP_FAILED, || Ok(set_up.done));
             }
             if set_up.open_defaults {
                 unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppUser=FocusViewer"), None, None, SW_SHOWNORMAL) };
             }
         }
         Ok(None) => {}
-        Err(error) => report(Err(error), ""),
+        Err(error) => report(SETUP_FAILED, || Err(error)),
     }
 }
 
@@ -240,10 +272,10 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Action::Uninstall => report(Place::standard().and_then(|place| uninstall(&place)), "FocusViewer is uninstalled."),
+        Action::Uninstall => report("FocusViewer could not be uninstalled", || uninstall(&Place::standard()?).map(|()| uninstalled())),
         Action::View(path) => {
             if let Err(error) = view(path) {
-                tell(&format!("{error:#}"), MB_ICONERROR);
+                tell_after(|| (Done { title: "FocusViewer could not open".into(), text: format!("{error:#}") }, false));
                 std::process::exit(1);
             }
         }

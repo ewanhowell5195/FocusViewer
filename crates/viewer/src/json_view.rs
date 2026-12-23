@@ -4,6 +4,7 @@ use anyhow::{Result, anyhow};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use ui::menu::{Entry, Mark};
 use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -385,17 +386,11 @@ fn menu(window: HWND, lparam: LPARAM) {
         let _ = unsafe { ClientToScreen(window, &mut at) };
         (x, y) = (at.x, at.y);
     }
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, if has_selection { MF_STRING } else { MF_STRING | MF_GRAYED }, COPY, w!("Copy\tCtrl+C"));
-        let _ = AppendMenuW(menu, MF_STRING, SELECT_ALL, w!("Select all\tCtrl+A"));
-        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, window, None).0 as usize;
-        let _ = DestroyMenu(menu);
-        match chosen {
-            COPY => copy(window),
-            SELECT_ALL => select_all(window),
-            _ => {}
-        }
+    let entry = |id, label: &str, shortcut: &str, enabled| Entry::Command { id, label: label.into(), shortcut: shortcut.into(), mark: Mark::Plain, enabled };
+    match crate::window::text_menu(window, (x, y), &[entry(COPY, "Copy", "Ctrl+C", has_selection), entry(SELECT_ALL, "Select all", "Ctrl+A", true)]) {
+        COPY => copy(window),
+        SELECT_ALL => select_all(window),
+        _ => {}
     }
 }
 

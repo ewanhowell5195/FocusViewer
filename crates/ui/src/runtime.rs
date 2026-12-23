@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::OnceLock;
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_core::{Error, HRESULT, HSTRING, s};
@@ -7,6 +8,11 @@ include!(concat!(env!("OUT_DIR"), "/files.rs"));
 
 pub fn is_beside(folder: &Path) -> bool {
     FILES.iter().all(|file| folder.join(file).is_file())
+}
+
+pub fn ready() -> bool {
+    static READY: OnceLock<bool> = OnceLock::new();
+    *READY.get_or_init(|| std::env::current_exe().ok().and_then(|program| program.parent().map(is_beside)).unwrap_or(false))
 }
 
 pub fn load() -> windows_core::Result<()> {
