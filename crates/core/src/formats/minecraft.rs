@@ -28,7 +28,7 @@ static STATE_LAYERS: LazyLock<Vec<Value>> = LazyLock::new(|| [include_str!("../.
 
 pub fn recognises(value: &Value) -> bool {
     let Some(object) = value.as_object() else { return false };
-    if ["asset", "format_version", "minecraft:geometry", "model_format"].iter().any(|key| object.contains_key(*key)) {
+    if ["asset", "model_format"].iter().any(|key| object.contains_key(*key)) || object.keys().any(|key| key.starts_with("minecraft:") || key.starts_with("geometry.")) {
         return false;
     }
     shape(object).is_some()
