@@ -55,7 +55,7 @@ Uninstall FocusViewer from the Windows settings, or run `focusviewer.exe` and pr
 
 Skins and animations work in glTF, FBX, COLLADA and USD.
 
-Minecraft files load their parents and textures from the resource pack they are in. Java model thumbnails look like they do in the inventory. A Bedrock file with several models shows them in a row.
+Minecraft files load their parents and textures from the resource pack they are in. Java models can use the OBJ, composite and separate transforms loaders from Forge, NeoForge and Porting Lib. Java model thumbnails look like they do in the inventory. A Bedrock file with several models shows them in a row.
 
 Other JSON files open as formatted text and keep their normal icon.
 

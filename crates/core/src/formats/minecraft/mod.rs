@@ -1,14 +1,17 @@
+mod obj;
+
 use super::builder::{Builder, Look, Part, extend, linear_color, surface};
 use super::{facing, flag, floats, number, pack_root, triple};
 use crate::gltf::{File, GuiLight};
 use crate::image::{Pixels, decode, encode_png};
 use crate::scene::FLIPBOOK;
 use anyhow::{Result, bail, ensure};
-use glam::{EulerRot, Mat3, Mat4, Vec2, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec2, Vec3};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -23,8 +26,8 @@ const BLOCK_ROTATION: Vec3 = Vec3::new(30.0, 135.0, 0.0);
 const BLOCK_SCALE: f32 = 0.625;
 const SLOT: f32 = 8.0;
 
-static COLORS: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("../../data/minecraft/colors.json")).unwrap_or_default());
-static STATE_LAYERS: LazyLock<Vec<Value>> = LazyLock::new(|| [include_str!("../../data/minecraft/default_blockstates_preferred.json"), include_str!("../../data/minecraft/default_blockstates.json")].iter().filter_map(|text| serde_json::from_str(text).ok()).collect());
+static COLORS: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("../../../data/minecraft/colors.json")).unwrap_or_default());
+static STATE_LAYERS: LazyLock<Vec<Value>> = LazyLock::new(|| [include_str!("../../../data/minecraft/default_blockstates_preferred.json"), include_str!("../../../data/minecraft/default_blockstates.json")].iter().filter_map(|text| serde_json::from_str(text).ok()).collect());
 
 pub fn recognises(value: &Value) -> bool {
     let Some(object) = value.as_object() else { return false };
@@ -49,10 +52,45 @@ fn shape(object: &Map<String, Value>) -> Option<Shape> {
         return Some(Shape::Item);
     }
     let elements = object.get("elements").and_then(Value::as_array).is_some_and(|elements| elements.iter().all(|element| element.get("from").is_some() && element.get("to").is_some()));
-    if elements || object.get("parent").is_some_and(Value::is_string) || object.get("textures").is_some_and(Value::is_object) {
+    if elements || object.get("parent").is_some_and(Value::is_string) || object.get("textures").is_some_and(Value::is_object) || Loader::of(object).is_some() {
         return Some(Shape::Model);
     }
     None
+}
+
+fn loader_name(layer: &Map<String, Value>) -> Option<&str> {
+    let loader = layer.get("loader").or_else(|| layer.get("porting_lib:loader"))?;
+    loader.as_str().or_else(|| loader.get("id")?.as_str())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Loader {
+    Obj,
+    Composite,
+    Separate,
+}
+
+impl Loader {
+    fn of(layer: &Map<String, Value>) -> Option<Self> {
+        let (namespace, name) = split(loader_name(layer)?);
+        match name {
+            _ if !["forge", "neoforge", "porting_lib"].contains(&namespace) => None,
+            "obj" => Some(Self::Obj),
+            "composite" => Some(Self::Composite),
+            "separate_transforms" | "separate-perspective" => Some(Self::Separate),
+            _ => None,
+        }
+    }
+}
+
+// These come with Forge and NeoForge themselves, so no pack has them
+fn loader_model(namespace: &str, path: &str) -> Option<Value> {
+    match path {
+        _ if !["forge", "neoforge"].contains(&namespace) => None,
+        "item/default" | "item/default-tool" => Some(json!({ "gui_light": "front" })),
+        "block/default" => Some(json!({ "parent": "block/block" })),
+        _ => None,
+    }
 }
 
 pub(super) fn split(id: &str) -> (&str, &str) {
@@ -170,8 +208,22 @@ struct Sprite {
 struct Resolved {
     textures: Map<String, Value>,
     elements: Vec<Value>,
+    obj: Option<obj::Settings>,
+    children: Vec<Value>,
+    separate: Option<Separate>,
+    transform: Mat4,
     gui: Option<Value>,
     light: GuiLight,
+}
+
+struct Separate {
+    base: Value,
+    gui: Option<Value>,
+}
+
+struct Obj {
+    meshes: Vec<obj::Mesh>,
+    materials: HashMap<String, obj::Material>,
 }
 
 type MaterialKey = (String, Option<[u8; 3]>, Option<&'static str>);
@@ -187,6 +239,7 @@ struct Load {
     gui_light: Option<GuiLight>,
     missing_image: Option<usize>,
     flipbooks: HashMap<usize, Vec<Value>>,
+    objs: HashMap<(String, Option<String>), Option<Rc<Obj>>>,
 }
 
 fn frame_size(size: Vec2, animation: &Value) -> Vec2 {
@@ -552,7 +605,7 @@ impl Load {
                 generated = namespace == "minecraft" && path == "builtin/generated";
                 break;
             }
-            match self.assets.json(&format!("assets/{namespace}/models/{path}.json")) {
+            match self.assets.json(&format!("assets/{namespace}/models/{path}.json")).or_else(|| loader_model(namespace, path)) {
                 Some(json) => stack.push(json),
                 None => {
                     self.builder.missing("A parent model", &parent);
@@ -567,7 +620,28 @@ impl Load {
             }
         }
         let elements = stack.iter().find_map(|layer| layer.get("elements").and_then(Value::as_array)).cloned();
+        let mut visibility = Map::new();
+        for (name, shown) in stack.iter().filter_map(|layer| layer.get("visibility")).filter_map(Value::as_object).flatten() {
+            visibility.entry(name.clone()).or_insert_with(|| shown.clone());
+        }
+        let hidden = |name: &str| visibility.get(name).and_then(Value::as_bool) == Some(false);
+        let (mut obj, mut children, mut separate) = (None, Vec::new(), None);
+        let loaded = stack.iter().filter_map(Value::as_object).find(|layer| loader_name(layer).is_some()).and_then(|layer| Some((Loader::of(layer)?, layer)));
+        match loaded {
+            Some((Loader::Obj, layer)) => obj = Some(obj::Settings::new(layer, visibility)),
+            Some((Loader::Composite, layer)) => {
+                let named = ["children", "parts"].into_iter().filter_map(|key| layer.get(key)?.as_object()).flatten();
+                children = named.filter(|(name, _)| !hidden(name)).map(|(_, child)| child.clone()).collect();
+            }
+            Some((Loader::Separate, layer)) => {
+                let gui = layer.get("perspectives").and_then(|perspectives| perspectives.get("gui")).filter(|gui| gui.is_object()).cloned();
+                separate = Some(Separate { base: layer.get("base").cloned().unwrap_or_default(), gui });
+            }
+            None => {}
+        }
+        let transform = stack.iter().find_map(|layer| layer.get("transform")).map_or(Mat4::IDENTITY, root_transform);
         let elements = match elements {
+            _ if loaded.is_some() => Vec::new(),
             Some(elements) => elements,
             None if generated => self.generate(&textures),
             None => Vec::new(),
@@ -578,7 +652,7 @@ impl Load {
             None if generated => GuiLight::Front,
             _ => GuiLight::Side,
         };
-        Resolved { textures, elements, gui, light }
+        Resolved { textures, elements, obj, children, separate, transform, gui, light }
     }
 
     fn generate(&mut self, textures: &Map<String, Value>) -> Vec<Value> {
@@ -657,13 +731,26 @@ impl Load {
         elements
     }
 
+    fn resolve_shown(&mut self, model: &Value, in_slot: bool) -> Option<Resolved> {
+        let mut model = model.clone();
+        let mut light = None;
+        for _ in 0..DEEPEST {
+            let mut resolved = match model {
+                Value::String(id) => self.resolve(&id)?,
+                Value::Object(_) => self.resolve_value(model),
+                _ => return None,
+            };
+            resolved.light = *light.get_or_insert(resolved.light);
+            match resolved.separate {
+                Some(Separate { base, gui }) => model = gui.filter(|_| in_slot).unwrap_or(base),
+                None => return Some(resolved),
+            }
+        }
+        None
+    }
+
     fn place(&mut self, placed: &Placed, gui: bool) {
-        let resolved = match &placed.model {
-            Value::String(id) => self.resolve(id),
-            Value::Object(_) => Some(self.resolve_value(placed.model.clone())),
-            _ => None,
-        };
-        let Some(resolved) = resolved else { return };
+        let Some(resolved) = self.resolve_shown(&placed.model, gui && placed.kind != Kind::Block) else { return };
         let gui = gui.then(|| {
             self.gui_light.get_or_insert(if placed.kind == Kind::Block { GuiLight::World } else { resolved.light });
             let display = match placed.kind {
@@ -683,8 +770,117 @@ impl Load {
             Some(transform) => corner * transform * Mat4::from_translation(Vec3::splat(8.0)) * block * corner,
             None => block * corner,
         };
+        self.draw(&resolved, placed, outer, gui, &mut Vec::new());
+    }
+
+    fn draw(&mut self, resolved: &Resolved, placed: &Placed, outer: Mat4, gui: Option<(Mat4, Kind)>, within: &mut Vec<Value>) {
+        let outer = outer * resolved.transform;
         for element in &resolved.elements {
             self.element(element, &resolved.textures, placed, outer, gui);
+        }
+        if let Some(settings) = &resolved.obj {
+            self.obj(settings, &resolved.textures, placed, outer, gui);
+        }
+        for child in &resolved.children {
+            if within.contains(child) {
+                self.builder.problems.push("A composite model contains itself, so part of it is not shown".into());
+                continue;
+            }
+            let Some(resolved) = self.resolve_shown(child, false) else { continue };
+            within.push(child.clone());
+            self.draw(&resolved, placed, outer, gui, within);
+            within.pop();
+        }
+    }
+
+    fn load_obj(&mut self, settings: &obj::Settings) -> Option<Rc<Obj>> {
+        let (namespace, path) = split(&settings.model);
+        let Some(bytes) = self.assets.read(&format!("assets/{namespace}/{path}")) else {
+            self.builder.missing("An OBJ model", &settings.model);
+            return None;
+        };
+        let model = match obj::read(&super::text(&bytes)) {
+            Ok(model) => model,
+            Err(error) => {
+                self.builder.problems.push(format!("The OBJ model \"{}\" cannot be read: {error}", settings.model));
+                return None;
+            }
+        };
+        if model.unpainted {
+            self.builder.problems.push(format!("Some faces of \"{}\" have no material, so they are not shown", settings.model));
+        }
+        let folder = path.rsplit_once('/').map_or(String::new(), |(folder, _)| format!("{folder}/"));
+        let mut materials = HashMap::new();
+        for library in settings.library.as_ref().map_or(&model.libraries[..], std::slice::from_ref) {
+            let file = match library.split_once(':') {
+                Some((namespace, path)) => format!("assets/{namespace}/{path}"),
+                None => format!("assets/{namespace}/{folder}{library}"),
+            };
+            match self.assets.read(&file) {
+                Some(bytes) => obj::read_library(&super::text(&bytes), &mut materials),
+                None => self.builder.missing("A material library", library),
+            }
+        }
+        for mesh in &model.meshes {
+            if !materials.contains_key(&mesh.material) {
+                self.builder.missing("A material", &mesh.material);
+            }
+        }
+        Some(Rc::new(Obj { meshes: model.meshes, materials }))
+    }
+
+    fn obj(&mut self, settings: &obj::Settings, textures: &Map<String, Value>, placed: &Placed, outer: Mat4, gui: Option<(Mat4, Kind)>) {
+        let key = (settings.model.clone(), settings.library.clone());
+        if !self.objs.contains_key(&key) {
+            let loaded = self.load_obj(settings);
+            self.objs.insert(key.clone(), loaded);
+        }
+        let Some(obj) = self.objs.get(&key).cloned().flatten() else { return };
+        let matrix = outer * Mat4::from_scale(Vec3::splat(16.0));
+        let normals = Mat3::from_mat4(matrix).inverse().transpose();
+        let view = gui.map_or(Mat4::IDENTITY, |(view, _)| view);
+        let mirrored = view.determinant() < 0.0;
+        let mut whole_alphas: HashMap<String, Option<&'static str>> = HashMap::new();
+        for mesh in obj.meshes.iter().filter(|mesh| settings.shows(mesh)) {
+            let material = obj.materials.get(&mesh.material);
+            let name = material.and_then(|material| material.texture.as_deref());
+            let id = name.and_then(|name| if name.starts_with('#') { reference(textures, name) } else { Some(name) }).map(str::to_string);
+            let tint = material.and_then(|material| material.tint).and_then(|tint| placed.tints.get(tint).copied().flatten());
+            let color = material.map_or([1.0; 3], |material| material.color);
+            let tint = if color == [1.0; 3] { tint } else { Some(std::array::from_fn(|at| color[at] * tint.map_or(1.0, |tint| tint[at]))) };
+            let glows = settings.emissive && material.is_some_and(|material| material.glows);
+            let shade = (glows || !settings.shaded).then_some(Vec3::Y);
+            let forced = name.is_some_and(|name| forced_translucent(textures, name));
+            let frame = id.as_deref().map_or(Vec2::ONE, |id| self.sprite(id).frame);
+            let whole_alpha = match &id {
+                Some(id) => *whole_alphas.entry(id.clone()).or_insert_with(|| self.pixels(id).and_then(|pixels| transparency(pixels, frame, [0.0, 0.0, 16.0 / frame.x, 16.0 / frame.y]))),
+                None => None,
+            };
+            for face in &mesh.faces {
+                let uvs = face.iter().map(|corner| if settings.flip { Vec2::new(corner.uv.x, 1.0 - corner.uv.y) } else { corner.uv });
+                let alpha = match &id {
+                    _ if forced => Some("BLEND"),
+                    Some(id) if whole_alpha.is_some() && frame == Vec2::ONE => {
+                        let (low, high) = uvs.clone().fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(low, high), uv| (low.min(uv), high.max(uv)));
+                        self.pixels(id).and_then(|pixels| transparency(pixels, frame, [low.x * 16.0, low.y * 16.0, high.x * 16.0, high.y * 16.0]))
+                    }
+                    _ => whole_alpha,
+                };
+                let (material, _) = self.material(id.as_deref(), tint, alpha);
+                let parts = if gui.is_some() { &mut self.gui_parts } else { &mut self.parts };
+                let part = parts.entry(material).or_insert_with(|| Part { material: Some(material), ..Default::default() });
+                let first = part.positions.len() as u32;
+                for (corner, uv) in face.iter().zip(uvs) {
+                    let (lit, shade) = lighting((normals * corner.normal).normalize_or_zero(), shade, gui);
+                    part.positions.push(view.transform_point3(matrix.transform_point3(corner.position)).to_array());
+                    part.normals.push(lit.to_array());
+                    part.shades.push(shade.to_array());
+                    part.uvs.push((uv * frame).to_array());
+                }
+                for last in 2..face.len() as u32 {
+                    part.indices.extend(if mirrored { [first, first + last, first + last - 1] } else { [first, first + last - 1, first + last] });
+                }
+            }
         }
     }
 
@@ -748,24 +944,12 @@ impl Load {
                     rotate_uv(&mut quad, if turned == "north" { -lock_z } else { lock_z });
                 }
             }
-            let mut placed_corners = corners(direction, from, to).map(|point| matrix.transform_point3(point));
-            let mut normal = (normals * facing(direction)).normalize_or_zero();
-            let mut shading = normal;
-            let mut shade = Vec3::ZERO;
-            let parts = match gui {
-                Some((view, kind)) => {
-                    let block_normal = normal;
-                    placed_corners = placed_corners.map(|point| view.transform_point3(point));
-                    normal = (Mat3::from_mat4(view).inverse().transpose() * normal).normalize_or_zero();
-                    let lit = if kind == Kind::Block { block_normal } else { normal };
-                    shading = shade_override(element).filter(|_| kind != Kind::Item).unwrap_or(lit);
-                    &mut self.gui_parts
-                }
-                None => {
-                    shade = shade_override(element).unwrap_or_default();
-                    &mut self.parts
-                }
-            };
+            let normal = (normals * facing(direction)).normalize_or_zero();
+            let (shading, shade) = lighting(normal, shade_override(element), gui);
+            let view = gui.map_or(Mat4::IDENTITY, |(view, _)| view);
+            let placed_corners = corners(direction, from, to).map(|point| view.transform_point3(matrix.transform_point3(point)));
+            let normal = in_view(view, normal);
+            let parts = if gui.is_some() { &mut self.gui_parts } else { &mut self.parts };
             let part = parts.entry(material).or_insert_with(|| Part { material: Some(material), ..Default::default() });
             let first = part.positions.len() as u32;
             part.positions.extend(placed_corners.map(|point| point.to_array()));
@@ -837,6 +1021,36 @@ fn turn(degrees: Vec3) -> Mat4 {
     Mat4::from_rotation_x(degrees.x.to_radians()) * Mat4::from_rotation_y(degrees.y.to_radians()) * Mat4::from_rotation_z(degrees.z.to_radians())
 }
 
+fn rotation(value: &Value) -> Mat4 {
+    match value {
+        Value::Array(list) if list.first().is_some_and(Value::is_object) => list.iter().map(rotation).product(),
+        Value::Array(list) if list.len() == 4 => Mat4::from_quat(Quat::from_array(floats(Some(value), [0.0, 0.0, 0.0, 1.0])).normalize()),
+        Value::Array(_) => turn(triple(Some(value), Vec3::ZERO)),
+        _ => turn(Vec3::from_array(["x", "y", "z"].map(|axis| number(value, axis, 0.0)))),
+    }
+}
+
+fn root_transform(value: &Value) -> Mat4 {
+    if let Some(rows) = value.get("matrix").unwrap_or(value).as_array() {
+        let row = |at: usize, default: [f32; 4]| floats(rows.get(at), default);
+        let mut matrix = Mat4::from_cols_array_2d(&[row(0, [1.0, 0.0, 0.0, 0.0]), row(1, [0.0, 1.0, 0.0, 0.0]), row(2, [0.0, 0.0, 1.0, 0.0]), [0.0, 0.0, 0.0, 1.0]]).transpose();
+        matrix.w_axis = (matrix.w_axis.truncate() * 16.0).extend(1.0);
+        return matrix;
+    }
+    let turned = |names: [&str; 2]| names.iter().find_map(|name| value.get(*name)).map_or(Mat4::IDENTITY, rotation);
+    let scale = match value.get("scale") {
+        Some(Value::Number(scale)) => Vec3::splat(scale.as_f64().unwrap_or(1.0) as f32),
+        scale => triple(scale, Vec3::ONE),
+    };
+    let origin = match value.get("origin") {
+        Some(Value::String(origin)) if origin == "center" => Vec3::splat(8.0),
+        Some(Value::String(origin)) if origin == "corner" => Vec3::ZERO,
+        origin => triple(origin, Vec3::ONE) * 16.0,
+    };
+    let moved = Mat4::from_translation(origin + triple(value.get("translation"), Vec3::ZERO) * 16.0);
+    moved * turned(["rotation", "left_rotation"]) * Mat4::from_scale(scale) * turned(["right_rotation", "post-rotation"]) * Mat4::from_translation(-origin)
+}
+
 fn display_matrix(gui: Option<&Value>) -> Mat4 {
     let Some(gui) = gui else { return Mat4::IDENTITY };
     let translation = triple(gui.get("translation"), Vec3::ZERO).clamp(Vec3::splat(-80.0), Vec3::splat(80.0));
@@ -879,6 +1093,19 @@ fn shade_override(element: &Value) -> Option<Vec3> {
         None => return None,
     };
     FACES.contains(&direction).then(|| facing(direction))
+}
+
+fn in_view(view: Mat4, normal: Vec3) -> Vec3 {
+    (Mat3::from_mat4(view).inverse().transpose() * normal).normalize_or_zero()
+}
+
+fn lighting(normal: Vec3, shade: Option<Vec3>, gui: Option<(Mat4, Kind)>) -> (Vec3, Vec3) {
+    match gui {
+        Some((_, Kind::Block)) => (shade.unwrap_or(normal), Vec3::ZERO),
+        Some((view, Kind::Item)) => (in_view(view, normal), Vec3::ZERO),
+        Some((view, _)) => (shade.unwrap_or_else(|| in_view(view, normal)), Vec3::ZERO),
+        None => (normal, shade.unwrap_or_default()),
+    }
 }
 
 fn shows_in_gui(when: Option<&Value>) -> bool {
@@ -1051,6 +1278,7 @@ pub fn read(text: &str, path: Option<&Path>) -> Result<File> {
         gui_light: None,
         missing_image: None,
         flipbooks: HashMap::new(),
+        objs: HashMap::new(),
     };
     let mut placed = Vec::new();
     let mut gui_placed = Vec::new();
