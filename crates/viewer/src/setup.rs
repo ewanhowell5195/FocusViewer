@@ -50,6 +50,7 @@ fn form(choices: &Choices, offer: &Offer) -> Form {
         updates: choices.updates,
         installed: offer.installed,
         update: offer.update,
+        icon: Some(1),
     }
 }
 

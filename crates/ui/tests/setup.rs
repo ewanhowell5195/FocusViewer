@@ -49,6 +49,7 @@ fn form(thumbnails: &[&str], opening: &[&str]) -> Form {
         updates: true,
         installed: false,
         update: false,
+        icon: None,
     }
 }
 

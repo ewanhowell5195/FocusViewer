@@ -4,8 +4,11 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, mpsc};
 use windows_collections::{IMap, IVector};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON};
 use windows_core::{HRESULT, HSTRING, IInspectable, IUnknown, Interface, Ref, Result, implement, interface};
 
 #[interface("EECDBF0E-BAE9-4CB6-A68E-9598E1CB57BB")]
@@ -13,7 +16,7 @@ unsafe trait IWindowNative: IUnknown {
     fn window_handle(&self, handle: *mut HWND) -> HRESULT;
 }
 
-pub const TITLE: &str = "FocusViewer setup";
+pub const TITLE: &str = "FocusViewer Setup";
 pub const THUMBNAILS_HEADER: &str = "Thumbnails";
 pub const OPENING_HEADER: &str = "Opening";
 pub const FOOTNOTE: &str = "Thumbnails covers the preview pane too. Opening makes FocusViewer the app that opens the file.";
@@ -59,6 +62,7 @@ pub struct Form {
     pub updates: bool,
     pub installed: bool,
     pub update: bool,
+    pub icon: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -292,7 +296,7 @@ fn table(form: &Form) -> Result<(Grid, Column, Column)> {
     grid.SetColumnSpacing(24.0)?;
     columns(&grid, 4, None)?;
     rows(&grid, form.rows.len() + 2, None)?;
-    place(&grid, &label("Format", Some("BodyStrongTextBlockStyle"))?, 0, 0)?;
+    place(&grid, &label("Extension", Some("BodyStrongTextBlockStyle"))?, 0, 0)?;
     place(&grid, &label("Description", Some("BodyStrongTextBlockStyle"))?, 0, 1)?;
     let thumbnails_header = check_box(ALL_THUMBNAILS, Some(&label(THUMBNAILS_HEADER, Some("BodyStrongTextBlockStyle"))?), false)?;
     let opening_header = check_box(ALL_OPENING, Some(&label(OPENING_HEADER, Some("BodyStrongTextBlockStyle"))?), false)?;
@@ -327,6 +331,9 @@ fn launch() -> Result<()> {
     let (form, requests) = PENDING.take().expect("the setup form is set before the app starts");
     let window = Window::new()?;
     window.SetTitle(TITLE)?;
+    if let Some(icon) = form.icon {
+        set_icon(&window, icon)?;
+    }
 
     let body = StackPanel::new()?;
     body.SetPadding(edges(24.0, 16.0, 24.0, 24.0))?;
@@ -593,13 +600,30 @@ fn show(window: &Window) -> Result<()> {
     with_ui(|ui| ui.apply.cast::<UIElement>()?.Focus(FocusState::Programmatic).map(|_| ()))
 }
 
-fn hide(window: &Window, hidden: bool) -> Result<()> {
+fn handle(window: &Window) -> Result<HWND> {
     let mut handle = HWND::default();
+    unsafe { window.cast::<IWindowNative>()?.window_handle(&mut handle).ok()? };
+    Ok(handle)
+}
+
+fn hide(window: &Window, hidden: bool) -> Result<()> {
+    let handle = handle(window)?;
+    let region = hidden.then(|| unsafe { CreateRectRgn(0, 0, 0, 0) });
+    if unsafe { SetWindowRgn(handle, region, true) } == 0 {
+        return Err(windows_core::Error::from_thread());
+    }
+    Ok(())
+}
+
+fn set_icon(window: &Window, id: u16) -> Result<()> {
+    let handle = handle(window)?;
     unsafe {
-        window.cast::<IWindowNative>()?.window_handle(&mut handle).ok()?;
-        let region = hidden.then(|| CreateRectRgn(0, 0, 0, 0));
-        if SetWindowRgn(handle, region, true) == 0 {
-            return Err(windows_core::Error::from_thread());
+        let module = GetModuleHandleW(None)?;
+        let dpi = GetDpiForWindow(handle);
+        for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            let size = GetSystemMetricsForDpi(metric, dpi);
+            let icon = LoadImageW(Some(module.into()), windows_core::PCWSTR(id as usize as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)?;
+            SendMessageW(handle, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
         }
     }
     Ok(())
