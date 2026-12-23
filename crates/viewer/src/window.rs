@@ -43,6 +43,7 @@ const LABEL: f32 = 22.0;
 const DOLLY: f32 = 0.01;
 const CLICK_SLACK: i32 = 4;
 const OCCLUDED_WAIT: u32 = 200;
+const MENU_FRAME: u32 = 16;
 const PAINT_TIMER: usize = 1;
 const NEWS_TIMER: usize = 3;
 const NEWS_TIME: u32 = 12_000;
@@ -232,6 +233,7 @@ pub struct Viewer {
     loading: bool,
     failure: Option<String>,
     lost_at: Option<Instant>,
+    in_menu: bool,
     camera: Camera,
     untouched: bool,
     keep: Keep,
@@ -393,6 +395,7 @@ impl Viewer {
             loading: false,
             failure: None,
             lost_at: None,
+            in_menu: false,
             camera: Camera { fov: outside::saved_fov()?, ..Camera::start(Default::default()) },
             untouched: true,
             keep: Keep::Nothing,
@@ -837,10 +840,14 @@ impl Viewer {
             None => screen.renderer.blank(size)?,
         }
         let visible = screen.present(background, &notes, dpi, self.dark)?;
-        if busy && visible {
-            let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
-        } else if busy {
-            unsafe { SetTimer(Some(self.window), PAINT_TIMER, OCCLUDED_WAIT, None) };
+        match next_frame(busy, visible, self.in_menu) {
+            Some(Next::Now) => {
+                let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+            }
+            Some(Next::After(wait)) => {
+                unsafe { SetTimer(Some(self.window), PAINT_TIMER, wait, None) };
+            }
+            None => {}
         }
         Ok(busy)
     }
@@ -1259,8 +1266,29 @@ fn show_menu(cell: &RefCell<Viewer>, at: (i32, i32)) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+enum Next {
+    Now,
+    After(u32),
+}
+
+// Timers only fire when no repaint is waiting, and an open menu needs one to show its submenus.
+fn next_frame(busy: bool, visible: bool, in_menu: bool) -> Option<Next> {
+    match (busy, visible, in_menu) {
+        (false, _, _) => None,
+        (true, true, false) => Some(Next::Now),
+        (true, true, true) => Some(Next::After(MENU_FRAME)),
+        (true, false, _) => Some(Next::After(OCCLUDED_WAIT)),
+    }
+}
+
 fn handle(cell: &RefCell<Viewer>, window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     match message {
+        WM_ENTERMENULOOP => cell.try_borrow_mut().ok()?.in_menu = true,
+        WM_EXITMENULOOP => {
+            cell.try_borrow_mut().ok()?.in_menu = false;
+            let _ = unsafe { InvalidateRect(Some(window), None, false) };
+        }
         WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_PAINT => {
             let mut viewer = cell.try_borrow_mut().ok()?;
@@ -1918,6 +1946,24 @@ mod tests {
         assert_eq!(clips, [1, 2, 0]);
         test.key(VK_N);
         assert!(test.viewer().shown.as_ref().unwrap().details().contains("(2 of 3)"));
+    }
+
+    #[test]
+    fn an_open_menu_gets_quiet_moments_while_an_animation_plays() {
+        assert_eq!(next_frame(true, true, false), Some(Next::Now));
+        assert_eq!(next_frame(true, true, true), Some(Next::After(MENU_FRAME)));
+        assert_eq!(next_frame(true, false, false), Some(Next::After(OCCLUDED_WAIT)));
+        assert_eq!(next_frame(true, false, true), Some(Next::After(OCCLUDED_WAIT)));
+        assert_eq!(next_frame(false, true, true), None);
+        let test = Test::open("moving.glb");
+        test.send(WM_ENTERMENULOOP, 1, 0);
+        assert!(test.viewer().in_menu);
+        let time = test.viewer().shown.as_ref().unwrap().time;
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(test.paint(), "the animation stopped while the menu was open");
+        assert!(test.viewer().shown.as_ref().unwrap().time > time);
+        test.send(WM_EXITMENULOOP, 1, 0);
+        assert!(!test.viewer().in_menu);
     }
 
     #[test]
