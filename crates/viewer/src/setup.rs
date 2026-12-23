@@ -1,7 +1,8 @@
 use crate::install::Choices;
+use crate::update::{self, Release};
 use anyhow::Result;
 use focusviewer::formats::FORMATS;
-use ui::setup::{Answer, Done, Form, NewMenu, Picked, Row};
+use ui::setup::{Answer, Done, Form, NewMenu, Picked, Row, Updates};
 
 pub struct Offer {
     pub installed: bool,
@@ -51,6 +52,7 @@ fn form(choices: &Choices, offer: &Offer) -> Form {
         installed: offer.installed,
         update: offer.update,
         icon: Some(1),
+        version: env!("CARGO_PKG_VERSION"),
     }
 }
 
@@ -61,8 +63,22 @@ fn outcome(answer: Answer) -> Outcome {
     }
 }
 
+struct Updater(Option<Release>);
+
+impl Updates for Updater {
+    fn latest(&mut self) -> std::result::Result<Option<String>, String> {
+        self.0 = update::latest().map_err(|error| format!("{error:#}"))?;
+        Ok(self.0.as_ref().map(|release| release.version.clone()))
+    }
+
+    fn install(&mut self) -> std::result::Result<(), String> {
+        let release = self.0.as_ref().expect("an update was found before it was installed");
+        update::install(release).map_err(|error| format!("{error:#}"))
+    }
+}
+
 pub fn ask(choices: &Choices, offer: &Offer, act: impl FnOnce(Outcome) -> Result<Done> + Send) -> Result<()> {
-    ui::setup::run(form(choices, offer), |answer| act(outcome(answer)).map_err(|error| format!("{error:#}")))?;
+    ui::setup::run(form(choices, offer), |answer| act(outcome(answer)).map_err(|error| format!("{error:#}")), Updater(None))?;
     Ok(())
 }
 

@@ -21,6 +21,26 @@ fn done(title: &str, text: &str) -> Outcome {
     Ok(Done { title: title.into(), text: text.into() })
 }
 const LIMIT: Duration = Duration::from_secs(30);
+const VERSION: &str = "1.2.3";
+const INSTALLED: &str = "installed the update";
+
+type Latest = Result<Option<&'static str>, &'static str>;
+
+struct Fake {
+    latest: Latest,
+    answers: PathBuf,
+}
+
+impl Updates for Fake {
+    fn latest(&mut self) -> Result<Option<String>, String> {
+        self.latest.map(|found| found.map(String::from)).map_err(String::from)
+    }
+
+    fn install(&mut self) -> Result<(), String> {
+        std::fs::write(&self.answers, INSTALLED).unwrap();
+        Ok(())
+    }
+}
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -54,6 +74,7 @@ fn form(thumbnails: &[&str], opening: &[&str]) -> Form {
         installed: false,
         update: false,
         icon: None,
+        version: VERSION,
     }
 }
 
@@ -98,12 +119,25 @@ fn open(test: &str, form: fn() -> Form) -> Option<Session> {
 }
 
 fn open_with(test: &str, form: fn() -> Form, outcome: Outcome) -> Option<Session> {
+    open_updating(test, form, outcome, Ok(None))
+}
+
+fn installed_form() -> Form {
+    Form { installed: true, ..sample() }
+}
+
+fn open_updating(test: &str, form: fn() -> Form, outcome: Outcome, latest: Latest) -> Option<Session> {
     if std::env::var(CHILD).as_deref() == Ok(test) {
         let answers = PathBuf::from(std::env::var(ANSWERS).unwrap());
-        let result = run(form(), |answer| {
-            std::fs::write(&answers, format!("{answer:?}")).unwrap();
-            outcome
-        });
+        let fake = Fake { latest, answers: answers.clone() };
+        let result = run(
+            form(),
+            |answer| {
+                std::fs::write(&answers, format!("{answer:?}")).unwrap();
+                outcome
+            },
+            fake,
+        );
         if let Err(error) = &result {
             std::fs::write(answers.with_extension("error"), format!("{error:?}")).unwrap();
         }
@@ -491,4 +525,52 @@ fn every_label_fits_in_the_window() {
         labels += 1;
     }
     assert!(labels > ROWS.len() * 4, "only {labels} labels were found");
+}
+
+#[test]
+fn only_an_installed_copy_can_check_for_updates() {
+    let Some(session) = open("only_an_installed_copy_can_check_for_updates", sample) else { return };
+    assert!(session.find(CHECK_UPDATES).is_none());
+    session.close();
+    assert_eq!(session.finish(), None);
+}
+
+#[test]
+fn checking_for_updates_says_when_it_is_up_to_date() {
+    let Some(session) = open_updating("checking_for_updates_says_when_it_is_up_to_date", installed_form, done(DONE_TITLE, DONE_TEXT), Ok(None)) else { return };
+    assert_eq!(session.name(CHECK_UPDATES), CHECK_UPDATES_TEXT);
+    session.invoke(CHECK_UPDATES);
+    session.wait_until(UP_TO_DATE, || session.named(UP_TO_DATE));
+    session.dismiss(&up_to_date_text(VERSION));
+    session.wait_until("the message closing", || session.named(UP_TO_DATE).is_none().then_some(()));
+    session.invoke(CANCEL);
+    assert_eq!(session.finish(), None);
+}
+
+#[test]
+fn a_found_update_asks_first_then_installs() {
+    let Some(session) = open_updating("a_found_update_asks_first_then_installs", installed_form, done(DONE_TITLE, DONE_TEXT), Ok(Some("9.9.9"))) else { return };
+    let title = available_title("9.9.9");
+    session.invoke(CHECK_UPDATES);
+    session.wait_until(&title, || session.named(&title));
+    assert!(session.named(&available_text(VERSION, "9.9.9")).is_some(), "the question does not give both versions");
+    session.invoke("CloseButton");
+    session.wait_until("the question closing", || session.named(&title).is_none().then_some(()));
+    session.invoke(CHECK_UPDATES);
+    session.wait_until(&title, || session.named(&title));
+    session.invoke("PrimaryButton");
+    session.wait_until(UPDATED, || session.named(UPDATED));
+    session.dismiss(&updated_text("9.9.9"));
+    assert_eq!(session.finish().as_deref(), Some(INSTALLED));
+}
+
+#[test]
+fn a_failed_update_check_says_why() {
+    let Some(session) = open_updating("a_failed_update_check_says_why", installed_form, done(DONE_TITLE, DONE_TEXT), Err("GitHub could not be reached")) else { return };
+    session.invoke(CHECK_UPDATES);
+    session.wait_until(CHECK_FAILED, || session.named(CHECK_FAILED));
+    session.dismiss("GitHub could not be reached");
+    session.wait_until("the message closing", || session.named(CHECK_FAILED).is_none().then_some(()));
+    session.invoke(CANCEL);
+    assert_eq!(session.finish(), None);
 }

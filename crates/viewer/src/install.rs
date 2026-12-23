@@ -233,6 +233,14 @@ pub(crate) fn last_check(place: &Place) -> Result<Option<SystemTime>> {
     Ok(read_text(&place.own(), "UpdateChecked")?.and_then(|text| text.parse().ok()).map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds)))
 }
 
+pub(crate) fn declined_update(place: &Place) -> Result<Option<String>> {
+    read_text(&place.own(), "UpdateDeclined")
+}
+
+pub(crate) fn decline_update(place: &Place, version: &str) -> Result<()> {
+    write_text(&place.own(), "UpdateDeclined", version)
+}
+
 pub fn previous_version(place: &Place) -> Result<Option<String>> {
     read_text(&place.uninstall_entry(), "DisplayVersion")
 }
@@ -728,6 +736,20 @@ mod tests {
         assert!(new.contains(&"fbx") && new.contains(&"json") && !new.contains(&"glb") && !new.contains(&"obj"));
         uninstall(place).unwrap();
         assert_eq!((previous_version(place).unwrap(), new_formats(place).unwrap()), (None, None));
+    }
+
+    #[test]
+    fn a_declined_update_is_remembered_until_uninstall() {
+        let sandbox = Sandbox::new("declined");
+        let (from, place) = (&sandbox.from, &sandbox.place);
+        install(from, place, &everything()).unwrap();
+        assert_eq!(declined_update(place).unwrap(), None);
+        decline_update(place, "9.9.9").unwrap();
+        assert_eq!(declined_update(place).unwrap().as_deref(), Some("9.9.9"));
+        install(from, place, &everything()).unwrap();
+        assert_eq!(declined_update(place).unwrap().as_deref(), Some("9.9.9"), "saving settings forgot the declined update");
+        uninstall(place).unwrap();
+        assert_eq!(declined_update(place).unwrap(), None);
     }
 
     #[test]

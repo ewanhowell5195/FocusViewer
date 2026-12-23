@@ -72,7 +72,8 @@ impl Source {
 enum Arrival {
     Device(Result<Box<Renderer>>),
     Scene(u32, Result<Box<Scene>>),
-    Updated(Result<Option<String>>),
+    Found(Result<Option<update::Release>>),
+    Updated(Result<String>),
 }
 
 struct Parcel(Arrival);
@@ -320,6 +321,47 @@ mod outside {
         crate::install::keep_field_of_view(&crate::install::Place::standard()?, fov as u32)
     }
 
+    pub fn confirm_update(window: HWND, version: &str) -> Result<bool> {
+        use anyhow::Context;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows::Win32::UI::Controls::{TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON, TDF_POSITION_RELATIVE_TO_WINDOW};
+        type TaskDialogIndirect = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut windows::core::BOOL) -> windows::core::HRESULT;
+        const UPDATE: i32 = 100;
+        let heading = crate::system::wide(ui::setup::available_title(version));
+        let text = crate::system::wide(ui::setup::available_text(env!("CARGO_PKG_VERSION"), version));
+        let label = crate::system::wide("Update");
+        let buttons = [TASKDIALOG_BUTTON { nButtonID: UPDATE, pszButtonText: windows::core::PCWSTR(label.as_ptr()) }];
+        let config = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: window,
+            dwFlags: TDF_POSITION_RELATIVE_TO_WINDOW,
+            dwCommonButtons: TDCBF_CANCEL_BUTTON,
+            pszWindowTitle: windows::core::w!("FocusViewer"),
+            pszMainInstruction: windows::core::PCWSTR(heading.as_ptr()),
+            pszContent: windows::core::PCWSTR(text.as_ptr()),
+            cButtons: buttons.len() as u32,
+            pButtons: buttons.as_ptr(),
+            nDefaultButton: UPDATE,
+            ..Default::default()
+        };
+        let mut pressed = 0;
+        // Looked up at run time: the shell DLL also links this code and loads where only comctl32 version 5, which lacks it, is active.
+        let task_dialog: TaskDialogIndirect = unsafe {
+            let comctl = LoadLibraryW(windows::core::w!("comctl32.dll"))?;
+            std::mem::transmute(GetProcAddress(comctl, windows::core::s!("TaskDialogIndirect")).context("comctl32 version 6 is not loaded")?)
+        };
+        unsafe { task_dialog(&config, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut()) }.ok()?;
+        Ok(pressed == UPDATE)
+    }
+
+    pub fn install_update(release: &crate::update::Release) -> Result<()> {
+        crate::update::install(release)
+    }
+
+    pub fn decline_update(release: &crate::update::Release) -> Result<()> {
+        crate::install::decline_update(&crate::install::Place::standard()?, &release.version)
+    }
+
     thread_local! {
         static TOGGLES: RefCell<(HMENU, Vec<(i32, usize)>)> = RefCell::new((HMENU::default(), Vec::new()));
         static CLICKED: Cell<Option<usize>> = const { Cell::new(None) };
@@ -371,7 +413,7 @@ impl Viewer {
 
     pub fn check_for_updates(window: HWND) {
         if let Some(cell) = unsafe { cell_of(window) } {
-            cell.borrow().fetch(|| Arrival::Updated(install::Place::standard().and_then(|place| update::check(&place))));
+            cell.borrow().fetch(|| Arrival::Found(install::Place::standard().and_then(|place| update::check(&place))));
         }
     }
 
@@ -538,7 +580,8 @@ impl Viewer {
         self.redraw();
     }
 
-    fn arrived(&mut self) {
+    fn arrived(&mut self) -> Option<update::Release> {
+        let mut offered = None;
         while let Ok(Parcel(arrival)) = self.receiver.try_recv() {
             match arrival {
                 Arrival::Device(renderer) => match renderer.and_then(|renderer| Screen::new(*renderer, self.window)) {
@@ -550,10 +593,13 @@ impl Viewer {
                     }
                     Err(error) => self.fail("Direct3D could not start.", error),
                 },
+                Arrival::Found(found) => match found {
+                    Ok(release) => offered = release.or(offered),
+                    Err(error) => self.show_news(format!("FocusViewer could not check for updates: {error:#}"), NEWS_TIME),
+                },
                 Arrival::Updated(result) => {
                     let news = match result {
-                        Ok(None) => continue,
-                        Ok(Some(version)) => format!("FocusViewer {version} is installed and opens next time"),
+                        Ok(version) => format!("FocusViewer {version} is installed and opens next time"),
                         Err(error) => format!("FocusViewer could not update: {error:#}"),
                     };
                     self.show_news(news, NEWS_TIME);
@@ -587,6 +633,7 @@ impl Viewer {
             self.show(scene);
         }
         self.redraw();
+        offered
     }
 
     fn show(&mut self, mut scene: Box<Scene>) {
@@ -1266,6 +1313,21 @@ fn show_menu(cell: &RefCell<Viewer>, at: (i32, i32)) -> Result<()> {
     Ok(())
 }
 
+fn offer_update(cell: &RefCell<Viewer>, window: HWND, release: update::Release) {
+    match outside::confirm_update(window, &release.version) {
+        Ok(true) => cell.borrow().fetch(move || {
+            let installed = outside::install_update(&release);
+            Arrival::Updated(installed.map(|()| release.version))
+        }),
+        Ok(false) => {
+            if let Err(error) = outside::decline_update(&release) {
+                cell.borrow_mut().show_news(format!("FocusViewer could not remember that you declined the update: {error:#}"), NEWS_TIME);
+            }
+        }
+        Err(error) => cell.borrow_mut().show_news(format!("FocusViewer could not ask about the update: {error:#}"), NEWS_TIME),
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Next {
     Now,
@@ -1318,7 +1380,12 @@ fn handle(cell: &RefCell<Viewer>, window: HWND, message: u32, wparam: WPARAM, lp
             let area = unsafe { *(lparam.0 as *const RECT) };
             let _ = unsafe { SetWindowPos(window, None, area.left, area.top, area.right - area.left, area.bottom - area.top, SWP_NOZORDER | SWP_NOACTIVATE) };
         }
-        ARRIVED => cell.try_borrow_mut().ok()?.arrived(),
+        ARRIVED => {
+            let offered = cell.try_borrow_mut().ok()?.arrived();
+            if let Some(release) = offered {
+                offer_update(cell, window, release);
+            }
+        }
         CHANGED => run(cell, Command::Reload),
         WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN => {
             let modified = wparam.0 as u32 & (MK_CONTROL | MK_SHIFT).0 != 0;
@@ -1426,6 +1493,9 @@ mod tests {
             pub static SPAWNED: RefCell<Vec<(OsString, Vec<OsString>)>> = const { RefCell::new(Vec::new()) };
             pub static SPAWN_FAILS: Cell<bool> = const { Cell::new(false) };
             pub static COPIED: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+            pub static OFFERED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+            pub static ACCEPT_UPDATE: Cell<bool> = const { Cell::new(false) };
+            pub static DECLINED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         }
 
         pub fn reset() {
@@ -1436,6 +1506,9 @@ mod tests {
             SPAWNED.take();
             SPAWN_FAILS.set(false);
             COPIED.take();
+            OFFERED.take();
+            ACCEPT_UPDATE.set(false);
+            DECLINED.take();
         }
 
         pub fn device() -> Result<Gpu> {
@@ -1456,6 +1529,20 @@ mod tests {
 
         pub fn keep_fov(fov: f32) -> anyhow::Result<()> {
             SAVED_FOV.set(Some(fov));
+            Ok(())
+        }
+
+        pub fn confirm_update(_: HWND, version: &str) -> Result<bool> {
+            OFFERED.with_borrow_mut(|offered| offered.push(version.to_string()));
+            Ok(ACCEPT_UPDATE.get())
+        }
+
+        pub fn install_update(_: &crate::update::Release) -> Result<()> {
+            Ok(())
+        }
+
+        pub fn decline_update(release: &crate::update::Release) -> Result<()> {
+            DECLINED.with_borrow_mut(|declined| declined.push(release.version.clone()));
             Ok(())
         }
 
@@ -1946,6 +2033,24 @@ mod tests {
         assert_eq!(clips, [1, 2, 0]);
         test.key(VK_N);
         assert!(test.viewer().shown.as_ref().unwrap().details().contains("(2 of 3)"));
+    }
+
+    #[test]
+    fn a_found_update_is_only_installed_once_accepted() {
+        let test = Test::open("still.glb");
+        let found = || Arrival::Found(Ok(Some(update::Release::named("9.9.9"))));
+        let installed = |viewer: &Viewer| viewer.notes().iter().any(|note| note.text == "FocusViewer 9.9.9 is installed and opens next time");
+        test.viewer().fetch(found);
+        test.wait(|_| outside::OFFERED.with_borrow(|offered| !offered.is_empty()));
+        assert_eq!(outside::OFFERED.take(), ["9.9.9"]);
+        test.pump();
+        assert!(!installed(&test.viewer()), "a declined update was installed");
+        assert_eq!(outside::DECLINED.take(), ["9.9.9"]);
+        outside::ACCEPT_UPDATE.set(true);
+        test.viewer().fetch(found);
+        test.wait(installed);
+        assert_eq!(outside::OFFERED.take(), ["9.9.9"]);
+        assert!(outside::DECLINED.take().is_empty());
     }
 
     #[test]

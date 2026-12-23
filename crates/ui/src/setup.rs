@@ -23,9 +23,14 @@ pub const FOOTNOTE: &str = "Thumbnails covers the preview pane too. Opening make
 pub const CLASSIC_TEXT: &str = "Preview with FocusViewer in the classic menu";
 pub const NEW_MENU_TEXT: &str = "Preview with FocusViewer in the Windows 11 menu";
 pub const NEW_MENU_ADMIN_TEXT: &str = "Preview with FocusViewer in the Windows 11 menu (asks for admin approval)";
-pub const UPDATES_TEXT: &str = "Install new versions automatically";
+pub const UPDATES_TEXT: &str = "Check for new versions automatically";
 pub const UNINSTALL_QUESTION: &str = "Uninstall FocusViewer?";
 pub const UNINSTALL_TEXT: &str = "FocusViewer and its settings are removed, and whatever handled these files before is put back.";
+pub const CHECK_UPDATES_TEXT: &str = "Check for updates";
+pub const UP_TO_DATE: &str = "FocusViewer is up to date";
+pub const CHECK_FAILED: &str = "Update check failed";
+pub const UPDATE_FAILED: &str = "Update failed";
+pub const UPDATED: &str = "FocusViewer is updated";
 
 pub const ALL_THUMBNAILS: &str = "all-thumbnails";
 pub const ALL_OPENING: &str = "all-opening";
@@ -35,6 +40,23 @@ pub const UPDATES: &str = "updates";
 pub const APPLY: &str = "apply";
 pub const CANCEL: &str = "cancel";
 pub const UNINSTALL: &str = "uninstall";
+pub const CHECK_UPDATES: &str = "check-updates";
+
+pub fn available_title(version: &str) -> String {
+    format!("FocusViewer {version} is available")
+}
+
+pub fn available_text(current: &str, version: &str) -> String {
+    format!("You have version {current}. Do you want to update to version {version}?")
+}
+
+pub fn up_to_date_text(current: &str) -> String {
+    format!("Version {current} is the latest release.")
+}
+
+pub fn updated_text(version: &str) -> String {
+    format!("Version {version} is installed. Open Settings again to see any new options.")
+}
 
 pub fn thumbnails_id(extension: &str) -> String {
     format!("thumbnails-{extension}")
@@ -64,6 +86,12 @@ pub struct Form {
     pub installed: bool,
     pub update: bool,
     pub icon: Option<u16>,
+    pub version: &'static str,
+}
+
+pub trait Updates: Send {
+    fn latest(&mut self) -> std::result::Result<Option<String>, String>;
+    fn install(&mut self) -> std::result::Result<(), String>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,10 +117,18 @@ pub struct Done {
 
 pub type Outcome = std::result::Result<Done, String>;
 
+enum Work {
+    Answer(Answer),
+    Check,
+    Install,
+}
+
 struct Request {
-    answer: Answer,
+    work: Work,
     queue: DispatcherQueue,
 }
+
+type Reply = Box<dyn FnOnce() -> Result<()> + Send>;
 
 struct Column {
     header: CheckBox,
@@ -118,6 +154,8 @@ struct Ui {
     requests: mpsc::Sender<Request>,
     working: bool,
     area: RectInt32,
+    version: &'static str,
+    offered: Option<String>,
 }
 
 thread_local! {
@@ -135,7 +173,11 @@ fn panic_text(panic: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-pub fn run<F>(form: Form, act: F) -> Result<()>
+fn guarded<T>(work: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<T, String> {
+    std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| Err(panic_text(panic)))
+}
+
+pub fn run<F>(form: Form, act: F, mut updates: impl Updates) -> Result<()>
 where
     F: FnOnce(Answer) -> Outcome + Send,
 {
@@ -143,14 +185,30 @@ where
     std::thread::scope(|scope| {
         let (requests, received) = mpsc::channel::<Request>();
         scope.spawn(move || {
-            let Ok(request) = received.recv() else { return };
-            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| act(request.answer))).unwrap_or_else(|panic| Err(panic_text(panic)));
-            let finished = Mutex::new(Some(outcome));
-            let _ = request.queue.TryEnqueue(&DispatcherQueueHandler::new(move || {
-                if let Some(outcome) = finished.lock().unwrap().take() {
-                    fail_on_error(report(outcome));
-                }
-            }));
+            let mut act = Some(act);
+            while let Ok(request) = received.recv() {
+                let reply: Reply = match request.work {
+                    Work::Answer(answer) => {
+                        let act = act.take().expect("setup is answered once");
+                        let outcome = guarded(|| act(answer));
+                        Box::new(move || report(outcome))
+                    }
+                    Work::Check => {
+                        let found = guarded(|| updates.latest());
+                        Box::new(move || offer(found))
+                    }
+                    Work::Install => {
+                        let installed = guarded(|| updates.install());
+                        Box::new(move || installed_update(installed))
+                    }
+                };
+                let finished = Mutex::new(Some(reply));
+                let _ = request.queue.TryEnqueue(&DispatcherQueueHandler::new(move || {
+                    if let Some(reply) = finished.lock().unwrap().take() {
+                        fail_on_error(reply());
+                    }
+                }));
+            }
         });
         PENDING.set(Some((form, requests)));
         let started = Application::Start(&ApplicationInitializationCallback::new(|_| match XamlControlsXamlMetaDataProvider::new().and_then(|provider| Application::compose(App { provider })) {
@@ -364,6 +422,14 @@ fn launch() -> Result<()> {
     section(&body, "Updates")?;
     let updates = check_box(UPDATES, Some(&label(UPDATES_TEXT, None)?), form.updates)?;
     add(&body, &updates)?;
+    let check_updates = if form.installed {
+        let check = button(CHECK_UPDATES, CHECK_UPDATES_TEXT, None)?;
+        element(&check)?.SetMargin(edges(0.0, 8.0, 0.0, 0.0))?;
+        add(&body, &check)?;
+        Some(check)
+    } else {
+        None
+    };
 
     let scroll = ScrollViewer::new()?;
     scroll.cast::<ContentControl>()?.SetContent(&body)?;
@@ -426,6 +492,9 @@ fn launch() -> Result<()> {
     if let Some(uninstall) = &uninstall {
         uninstall.cast::<ButtonBase>()?.Click(|_, _| fail_on_error(ask_to_uninstall()))?.into_token();
     }
+    if let Some(check) = &check_updates {
+        check.cast::<ButtonBase>()?.Click(|_, _| fail_on_error(begin(Work::Check)))?.into_token();
+    }
     element(&root)?.Loaded(|_, _| fail_on_error(fit()))?.into_token();
     window.Closed(|_, closing| {
         if UI.with_borrow(|ui| ui.as_ref().is_some_and(|ui| ui.working))
@@ -437,7 +506,7 @@ fn launch() -> Result<()> {
     .into_token();
 
     let extensions = form.rows.iter().map(|row| row.extension).collect();
-    UI.set(Some(Ui { window: window.clone(), root, body, footer, scroll, extensions, thumbnails, opening, classic, new_menu, updates, apply, cancel, uninstall, busy, requests, working: false, area }));
+    UI.set(Some(Ui { window: window.clone(), root, body, footer, scroll, extensions, thumbnails, opening, classic, new_menu, updates, apply, cancel, uninstall, busy, requests, working: false, area, version: form.version, offered: None }));
     refresh_headers()?;
     window.Activate()
 }
@@ -492,23 +561,69 @@ fn picked(ui: &Ui) -> Result<Picked> {
     })
 }
 
-fn start(answer: Answer) -> Result<()> {
+fn set_working(ui: &mut Ui, working: bool) -> Result<()> {
+    ui.working = working;
+    ui.scroll.cast::<Control>()?.SetIsEnabled(!working)?;
+    for button in [Some(&ui.apply), Some(&ui.cancel), ui.uninstall.as_ref()].into_iter().flatten() {
+        button.cast::<Control>()?.SetIsEnabled(!working)?;
+    }
+    ui.busy.SetIsActive(working)
+}
+
+fn begin(work: Work) -> Result<()> {
     with_ui(|ui| {
-        ui.working = true;
-        ui.scroll.cast::<Control>()?.SetIsEnabled(false)?;
-        for button in [Some(&ui.apply), Some(&ui.cancel), ui.uninstall.as_ref()].into_iter().flatten() {
-            button.cast::<Control>()?.SetIsEnabled(false)?;
-        }
-        ui.busy.SetIsActive(true)?;
+        set_working(ui, true)?;
         let queue = DispatcherQueue::GetForCurrentThread()?;
-        ui.requests.send(Request { answer, queue }).expect("the setup worker is waiting");
+        ui.requests.send(Request { work, queue }).expect("the setup worker is waiting");
         Ok(())
     })
 }
 
 fn apply_choices() -> Result<()> {
     let picked = with_ui(|ui| picked(ui))?;
-    start(Answer::Apply(picked))
+    begin(Work::Answer(Answer::Apply(picked)))
+}
+
+fn offer(found: std::result::Result<Option<String>, String>) -> Result<()> {
+    let current = with_ui(|ui| {
+        set_working(ui, false)?;
+        ui.offered = found.clone().ok().flatten();
+        Ok(ui.version)
+    })?;
+    match found {
+        Ok(Some(version)) => {
+            let question = dialog(&available_title(&version), &available_text(current, &version), Some("Update"), "Cancel")?;
+            question
+                .Closed(|_, closed| {
+                    if closed.ok().is_ok_and(|closed| closed.Result().is_ok_and(|result| result == ContentDialogResult::Primary)) {
+                        fail_on_error(begin(Work::Install));
+                    }
+                })?
+                .into_token();
+            question.ShowAsync()?;
+        }
+        Ok(None) => {
+            dialog(UP_TO_DATE, &up_to_date_text(current), None, "OK")?.ShowAsync()?;
+        }
+        Err(error) => {
+            dialog(CHECK_FAILED, &error, None, "OK")?.ShowAsync()?;
+        }
+    }
+    Ok(())
+}
+
+fn installed_update(installed: std::result::Result<(), String>) -> Result<()> {
+    match installed {
+        Ok(()) => {
+            let version = with_ui(|ui| Ok(ui.offered.take().expect("an update was offered before it was installed")))?;
+            report(Ok(Done { title: UPDATED.into(), text: updated_text(&version) }))
+        }
+        Err(error) => {
+            with_ui(|ui| set_working(ui, false))?;
+            dialog(UPDATE_FAILED, &error, None, "OK")?.ShowAsync()?;
+            Ok(())
+        }
+    }
 }
 
 fn close() -> Result<()> {
@@ -538,7 +653,7 @@ fn ask_to_uninstall() -> Result<()> {
     question
         .Closed(|_, closed| {
             if closed.ok().is_ok_and(|closed| closed.Result().is_ok_and(|result| result == ContentDialogResult::Primary)) {
-                fail_on_error(start(Answer::Uninstall));
+                fail_on_error(begin(Work::Answer(Answer::Uninstall)));
             }
         })?
         .into_token();

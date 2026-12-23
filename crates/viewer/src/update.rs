@@ -13,10 +13,17 @@ pub const UPDATE: &str = "--update";
 const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const TIMEOUT: i32 = 30_000;
 
-#[derive(Debug, PartialEq)]
-struct Release {
-    version: String,
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    pub version: String,
     download: String,
+}
+
+#[cfg(test)]
+impl Release {
+    pub fn named(version: &str) -> Self {
+        Self { version: version.into(), download: format!("https://github.com/{REPOSITORY}/releases/download/v{version}/{PROGRAM}") }
+    }
 }
 
 fn version_of(tag: &str) -> Option<[u64; 3]> {
@@ -45,17 +52,27 @@ pub(crate) fn due(place: &Place, now: SystemTime) -> Result<bool> {
     Ok(install::last_check(place)?.is_none_or(|at| now.duration_since(at).is_ok_and(|since| since >= EVERY)))
 }
 
-pub(crate) fn check(place: &Place) -> Result<Option<String>> {
+pub(crate) fn check(place: &Place) -> Result<Option<Release>> {
     let now = SystemTime::now();
     if !due(place, now)? {
         return Ok(None);
     }
     install::checked_for_updates(place, now)?;
+    let declined = install::declined_update(place)?;
+    Ok(latest()?.filter(|release| worth_offering(&release.version, declined.as_deref())))
+}
+
+fn worth_offering(version: &str, declined: Option<&str>) -> bool {
+    declined.is_none_or(|declined| newer(version, declined))
+}
+
+pub fn latest() -> Result<Option<Release>> {
     let Some(json) = get(&format!("https://api.github.com/repos/{REPOSITORY}/releases/latest"), "application/vnd.github+json")? else { return Ok(None) };
     let release = release_of(&json)?;
-    if !newer(&release.version, env!("CARGO_PKG_VERSION")) {
-        return Ok(None);
-    }
+    Ok(newer(&release.version, env!("CARGO_PKG_VERSION")).then_some(release))
+}
+
+pub fn install(release: &Release) -> Result<()> {
     let bytes = get(&release.download, "application/octet-stream")?.with_context(|| format!("{} could not be found", release.download))?;
     ensure!(bytes.starts_with(b"MZ"), "the download of FocusViewer {} is not a program", release.version);
     let folder = std::env::temp_dir().join(format!("FocusViewer-update-{}", release.version));
@@ -64,8 +81,7 @@ pub(crate) fn check(place: &Place) -> Result<Option<String>> {
     std::fs::write(&program, bytes).with_context(|| format!("{} could not be written", program.display()))?;
     let result = run(&program);
     let _ = std::fs::remove_dir_all(&folder);
-    result.with_context(|| format!("FocusViewer {} could not be installed", release.version))?;
-    Ok(Some(release.version))
+    result.with_context(|| format!("FocusViewer {} could not be installed", release.version))
 }
 
 fn run(program: &Path) -> Result<()> {
@@ -151,6 +167,14 @@ mod tests {
         assert!(!newer("0.2.0-beta", "0.1.0"));
         assert!(!newer("0.2", "0.1.0"));
         assert!(!newer("latest", "0.1.0"));
+    }
+
+    #[test]
+    fn a_declined_version_is_only_offered_again_once_a_newer_one_is_out() {
+        assert!(worth_offering("0.3.0", None));
+        assert!(!worth_offering("0.3.0", Some("0.3.0")));
+        assert!(worth_offering("0.3.1", Some("0.3.0")));
+        assert!(!worth_offering("0.2.9", Some("0.3.0")));
     }
 
     #[test]
