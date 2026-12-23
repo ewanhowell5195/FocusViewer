@@ -1,4 +1,4 @@
-use super::loader_name;
+use super::java::loader_name;
 use anyhow::{Context, Result};
 use glam::{Vec2, Vec3};
 use serde_json::{Map, Value};

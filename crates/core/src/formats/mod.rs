@@ -1,5 +1,4 @@
 mod bbmodel;
-mod bedrock;
 mod builder;
 mod collada;
 mod fbx;
@@ -7,7 +6,6 @@ mod max;
 mod mesh;
 mod minecraft;
 mod off;
-mod optifine;
 mod ply;
 mod stl;
 mod three_mf;
@@ -88,10 +86,10 @@ fn text(bytes: &[u8]) -> String {
 }
 
 fn json_kind(bytes: &[u8]) -> Option<&'static str> {
-    let value = bedrock::lenient(&text(bytes))?;
-    if minecraft::recognises(&value) {
+    let value = minecraft::bedrock::lenient(&text(bytes))?;
+    if minecraft::java::recognises(&value) {
         Some("minecraft")
-    } else if bedrock::recognises(&value) {
+    } else if minecraft::bedrock::recognises(&value) {
         Some("bedrock")
     } else {
         None
@@ -178,9 +176,9 @@ pub fn read(bytes: Vec<u8>, path: Option<&Path>) -> Result<File> {
         "usd" | "usda" | "usdc" | "usdz" => usd::read(bytes, path),
         "vox" => vox::read(&bytes),
         "bbmodel" => bbmodel::read(&text(&bytes), folder),
-        "minecraft" => minecraft::read(&text(&bytes), path),
-        "optifine" => optifine::read(&text(&bytes), path),
-        "bedrock" => bedrock::read(&text(&bytes), path),
+        "minecraft" => minecraft::java::read(&text(&bytes), path),
+        "optifine" => minecraft::optifine::read(&text(&bytes), path),
+        "bedrock" => minecraft::bedrock::read(&text(&bytes), path),
         _ => bail!("this is not a kind of model that can be opened"),
     }
 }

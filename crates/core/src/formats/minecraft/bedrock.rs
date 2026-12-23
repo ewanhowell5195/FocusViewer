@@ -1,5 +1,5 @@
-use super::bbmodel::{FACES, Project};
-use super::{flag, list, pack_root, triple};
+use crate::formats::bbmodel::{FACES, Project};
+use crate::formats::{flag, list, pack_root, text, triple};
 use crate::gltf::File;
 use anyhow::{Context, Result, ensure};
 use glam::{Vec2, Vec3};
@@ -364,7 +364,7 @@ fn entity_index(root: &Path) -> Arc<Index> {
     }
     let mut index = Index::new();
     for file in files {
-        let Some(entity) = std::fs::read(&file).ok().and_then(|bytes| lenient_as::<EntityFile>(&super::text(&bytes))) else { continue };
+        let Some(entity) = std::fs::read(&file).ok().and_then(|bytes| lenient_as::<EntityFile>(&text(&bytes))) else { continue };
         let Some(description) = entity.main.map(|main| main.description) else { continue };
         let Some(texture) = chosen_texture(&description.textures) else { continue };
         for geometry in description.geometry.0.iter().filter_map(|(_, value)| value.as_str()) {
@@ -417,7 +417,7 @@ impl Pack {
 
     fn terrain_texture(&self, name: &str) -> Option<String> {
         let root = self.root.as_ref()?;
-        let value = lenient(&super::text(&crate::disk::read(root.join("textures").join("terrain_texture.json")).ok()?))?;
+        let value = lenient(&text(&crate::disk::read(root.join("textures").join("terrain_texture.json")).ok()?))?;
         let textures = value.get("texture_data")?.get(name)?.get("textures")?;
         let first = match textures {
             Value::Array(list) => list.first()?,

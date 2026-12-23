@@ -1,6 +1,6 @@
-use super::bbmodel::{Project, texture_uuid};
-use super::minecraft::{Assets, split};
-use super::{list, number, triple};
+use super::{Assets, split};
+use crate::formats::bbmodel::{Project, texture_uuid};
+use crate::formats::{list, number, text, triple};
 use crate::gltf::File;
 use anyhow::{Context, Result, ensure};
 use glam::{Vec2, Vec3};
@@ -184,7 +184,7 @@ impl Convert<'_> {
         ensure!(depth < DEEPEST, "the model's base ids loop or are nested too deeply");
         let mut merged = part.as_object().cloned().unwrap_or_default();
         if let Some(name) = part.get("model").and_then(Value::as_str) {
-            let found = self.place(name, "jpm").and_then(|place| self.bytes(&place)).and_then(|bytes| serde_json::from_str::<Value>(&super::text(&bytes)).ok());
+            let found = self.place(name, "jpm").and_then(|place| self.bytes(&place)).and_then(|bytes| serde_json::from_str::<Value>(&text(&bytes)).ok());
             match found {
                 Some(Value::Object(extra)) => {
                     for (key, value) in extra {
@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn finds_vanilla_entity_textures() {
-        let candidates: Vec<String> = include_str!("../../tests/vanilla_entity_textures.txt").lines().map(|line| format!("assets/minecraft/textures/{line}.png")).collect();
+        let candidates: Vec<String> = include_str!("../../../tests/vanilla_entity_textures.txt").lines().map(|line| format!("assets/minecraft/textures/{line}.png")).collect();
         let cases = [
             ("creeper", Some("creeper/creeper")),
             ("creeper2", Some("creeper/creeper")),
