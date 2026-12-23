@@ -223,13 +223,10 @@ void gs_wire(triangle Surface input[3], inout TriangleStream<WirePoint> stream) 
 }
 
 float4 ps_wire(WirePoint input) : SV_Target {
-  float3 step = max(fwidth(input.corner), 1e-6);
-  float3 pixels = input.corner / step;
-  float near = min(pixels.x, min(pixels.y, pixels.z));
-  float stroke = 1 - smoothstep(0.35, 1.35, near);
-  float height = 1 / max(step.x, max(step.y, step.z));
-  float sparse = lerp(0.3, 1, smoothstep(1.5, 6, height));
-  float alpha = stroke * sparse;
+  float3 dx = ddx(input.corner), dy = ddy(input.corner);
+  float3 step = max(sqrt(dx * dx + dy * dy), 1e-6);
+  float3 stroke = saturate(1 - input.corner / step);
+  float alpha = max(stroke.x, max(stroke.y, stroke.z));
   clip(alpha - 0.004);
   return float4(wireColor.rgb * alpha, alpha);
 }

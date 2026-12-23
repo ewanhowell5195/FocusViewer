@@ -82,38 +82,34 @@ fn the_wire_colour_follows_the_option() {
     assert_eq!(red.count(reddish), blue.count(bluish));
 }
 
-fn sphere_far_away(wire: Wire, around: u32) -> Shot {
-    let mut gltf = Gltf::default();
-    gltf.place(&Mesh::sphere(1.0, around, around / 2), color([0.6, 0.6, 0.6, 1.0]), [0.0; 3], [1.0; 3]);
-    let mut scene = gltf.scene();
-    let mut renderer = renderer();
-    let mut model = upload(&mut renderer, &mut scene);
-    let mut camera = Camera::start(model.center);
-    camera.frame_round(model.center, model.radius);
-    camera.distance *= 2.5;
-    let view = camera.view(1.0, model.center, model.radius);
-    draw(&mut renderer, &mut model, &view, &wired(wire), 1, SIZE)
-}
-
-fn mean_alpha(shot: &Shot) -> f32 {
-    let lines: Vec<u8> = shot.points().map(|(_, _, pixel)| pixel[3]).filter(|alpha| *alpha > 0).collect();
-    lines.iter().map(|alpha| *alpha as f32).sum::<f32>() / lines.len() as f32
+fn crossings(shot: &Shot, lines: impl Iterator<Item = Vec<(u32, u32)>>) -> Vec<f32> {
+    let mut inks = Vec::new();
+    for line in lines {
+        let mut ink = 0.0;
+        for (x, y) in line {
+            let alpha = shot.alpha(x, y) as f32 / 255.0;
+            if alpha > 0.0 {
+                ink += alpha;
+            } else if ink > 0.0 {
+                inks.push(ink);
+                ink = 0.0;
+            }
+        }
+    }
+    inks
 }
 
 #[test]
-fn dense_distant_meshes_fade_instead_of_turning_solid() {
-    let through = sphere_far_away(Wire::Through, 96);
-    through.save("wire_dense");
-    let inside: Vec<[u8; 4]> = through.points().filter(|(_, _, pixel)| pixel[3] == 255).map(|(_, _, pixel)| pixel).collect();
-    let solid = inside.iter().filter(|pixel| pixel[1] > 200 && pixel[0] < 80).count() as f32 / inside.len() as f32;
-    assert!(solid < 0.2, "{:.0}% of the dense sphere is solid line colour", solid * 100.0);
-    let tint = inside.iter().map(|pixel| pixel[1] as f32 - (pixel[0] as f32 + pixel[2] as f32) / 2.0).sum::<f32>() / inside.len() as f32;
-    assert!(tint < 160.0, "the dense sphere is tinted {tint} towards the line colour");
-    let dense = mean_alpha(&sphere_far_away(Wire::Alone, 96));
-    assert!(dense < 180.0, "dense lines alone average alpha {dense}");
-    let near = cube_shot(&wired(Wire::Alone));
-    assert!(near.count(|pixel| pixel[3] >= 250) > 50, "lines on a large shape are not drawn at full strength");
-    assert!(mean_alpha(&near) > dense);
+fn lines_are_one_pixel_wide_at_full_strength() {
+    let shot = cube_shot(&wired(Wire::Alone));
+    let rows = (0..SIZE.1).map(|y| (0..SIZE.0).map(|x| (x, y)).collect());
+    let columns = (0..SIZE.0).map(|x| (0..SIZE.1).map(|y| (x, y)).collect());
+    let mut inks = crossings(&shot, rows);
+    inks.extend(crossings(&shot, columns));
+    inks.sort_by(f32::total_cmp);
+    let median = inks[inks.len() / 2];
+    assert!((0.8..1.3).contains(&median), "a line crossing holds {median} pixels of ink");
+    assert!(shot.count(|pixel| pixel[3] >= 128) > 100, "lines are faded");
 }
 
 #[test]
