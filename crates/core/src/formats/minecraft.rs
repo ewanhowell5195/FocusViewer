@@ -751,6 +751,7 @@ impl Load {
             let mut placed_corners = corners(direction, from, to).map(|point| matrix.transform_point3(point));
             let mut normal = (normals * facing(direction)).normalize_or_zero();
             let mut shading = normal;
+            let mut shade = Vec3::ZERO;
             let parts = match gui {
                 Some((view, kind)) => {
                     let block_normal = normal;
@@ -760,12 +761,16 @@ impl Load {
                     shading = shade_override(element).filter(|_| kind != Kind::Item).unwrap_or(lit);
                     &mut self.gui_parts
                 }
-                None => &mut self.parts,
+                None => {
+                    shade = shade_override(element).unwrap_or_default();
+                    &mut self.parts
+                }
             };
             let part = parts.entry(material).or_insert_with(|| Part { material: Some(material), ..Default::default() });
             let first = part.positions.len() as u32;
             part.positions.extend(placed_corners.map(|point| point.to_array()));
             part.normals.extend([shading.to_array(); 4]);
+            part.shades.extend([shade.to_array(); 4]);
             part.uvs.extend(quad.map(|uv| [uv.x / 16.0 * frame.x, uv.y / 16.0 * frame.y]));
             let outward = (placed_corners[2] - placed_corners[0]).cross(placed_corners[1] - placed_corners[0]).dot(normal) >= 0.0;
             let order = if outward { [0, 2, 1, 2, 3, 1] } else { [0, 1, 2, 2, 1, 3] };

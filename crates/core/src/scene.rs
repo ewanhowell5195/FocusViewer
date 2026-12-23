@@ -87,6 +87,9 @@ pub const EMISSIVE: usize = 4;
 
 const SOFT_EDGE: usize = 8;
 pub const UNSURE_ALPHA: &str = "UNSURE";
+pub const SHADE: &str = "_SHADE";
+// model.hlsl tells these apart from real tangents, whose w is 1 or -1
+const SHADED: f32 = 2.0;
 const GROUND_THICKNESS: f32 = 0.005;
 const GROUND_WIDTH: f32 = 0.5;
 const GROUND_HEIGHT: f32 = 0.15;
@@ -252,6 +255,11 @@ fn load_shape(file: &File, primitive: &Primitive) -> Result<Shape> {
     }
     if let Some(values) = read::<4>(file, &draco, primitive, "TANGENT")? {
         vertices.iter_mut().zip(values).for_each(|(vertex, value)| vertex.tangent = value);
+    }
+    if let Some(values) = read::<3>(file, &draco, primitive, SHADE)? {
+        for (vertex, [x, y, z]) in vertices.iter_mut().zip(values).filter(|(_, value)| *value != [0.0; 3]) {
+            vertex.tangent = [x, y, z, SHADED];
+        }
     }
     if let Some(values) = read::<2>(file, &draco, primitive, "TEXCOORD_0")? {
         vertices.iter_mut().zip(values).for_each(|(vertex, value)| vertex.uv0 = value);

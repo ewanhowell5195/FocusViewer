@@ -386,6 +386,7 @@ float4 ps_model(Surface input, bool front : SV_IsFrontFace) : SV_Target {
     edge = lerp(specularStrength, 1, metal);
     dielectric = 1 - metal;
   }
+  float3 litNormal = input.tangent.w > 1.5 ? normalize(input.tangent.xyz) : normal;
   float3 bend = fwidth(normal);
   rough = saturate(sqrt(sqrt(saturate(pow(max(rough, 0.03), 4) + min(dot(bend, bend) * 0.25, 0.18)))));
 
@@ -398,7 +399,7 @@ float4 ps_model(Surface input, bool front : SV_IsFrontFace) : SV_Target {
 
   float3 open = 0;
   [loop] for (uint i = 0; i < lightCount; i++) {
-    open += lights[i].color.rgb * saturate(dot(normal, lights[i].towards.xyz));
+    open += lights[i].color.rgb * saturate(dot(litNormal, lights[i].towards.xyz));
   }
   float glossOpen = 1e-3, glossReached = 1e-3, wideOpen = 1e-4, wideReached = 1e-4;
   [loop] for (uint j = 0; j < occluderCount; j++) {

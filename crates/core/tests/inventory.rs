@@ -5,7 +5,7 @@ use common::Folder;
 use focusviewer::render::thumbnail;
 use focusviewer::scene::Scene;
 use glam::{Mat4, Vec3};
-use render_kit::{Shot, renderer};
+use render_kit::{PLAIN, Shot, draw, renderer, upload, view};
 use serde_json::json;
 
 const SIZE: u32 = 128;
@@ -91,4 +91,31 @@ fn translucent_textures_stay_translucent_with_straight_alpha() {
     for (channel, expected) in [(0, 200), (1, 100), (2, 50)] {
         assert!((middle[channel] as i32 - expected).abs() <= 3, "{middle:?} is not the texture colour");
     }
+}
+
+#[test]
+fn shade_overrides_light_every_face_alike_in_the_viewer() {
+    let folder = pack("viewer-shade");
+    let face = json!({ "texture": "#all" });
+    let faces = json!({ "north": face, "west": face, "up": face });
+    let mut shades = Vec::new();
+    for (name, key, value) in [("plain", "shade", json!(true)), ("old", "shade", json!(false)), ("up", "shade_direction_override", json!("up")), ("north", "shade_direction_override", json!("north"))] {
+        let file = format!("assets/fvtest/models/block/{name}.json");
+        folder.write(&file, json!({ "textures": { "all": "fvtest:block/white" }, "elements": [{ "from": [0, 0, 0], "to": [16, 16, 16], key: value, "faces": faces }] }).to_string());
+        let mut scene = folder.open(&file);
+        let mut renderer = renderer();
+        let mut model = upload(&mut renderer, &mut scene);
+        let view = view(&model, &scene, (SIZE, SIZE));
+        let shot = draw(&mut renderer, &mut model, &view, &PLAIN, 4, (SIZE, SIZE));
+        shades.push([Vec3::Y, Vec3::Z, Vec3::X].map(|side| {
+            let at = (view.projection * view.matrix).project_point3((scene.low + scene.high + side * (scene.high - scene.low)) / 2.0);
+            shot.at(((at.x + 1.0) / 2.0 * SIZE as f32) as u32, ((1.0 - at.y) / 2.0 * SIZE as f32) as u32)[1] as i32
+        }));
+    }
+    let [plain, old, up, north] = shades[..] else { unreachable!() };
+    let alike = |shade: [i32; 3], wanted: i32| shade.iter().all(|value| (value - wanted).abs() <= 2);
+    assert!(plain[0] - plain[1] > 10 && plain[1] - plain[2] > 10, "faces are not shaded by direction: {plain:?}");
+    assert!(alike(up, plain[0]), "{up:?} should all be {}", plain[0]);
+    assert_eq!(old, up);
+    assert!(alike(north, plain[1]), "{north:?} should all be {}", plain[1]);
 }

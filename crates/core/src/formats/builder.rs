@@ -1,6 +1,6 @@
 use crate::gltf::{Accessor, Animation, AnimationSampler, BufferView, Channel, Document, File, GuiLight, Image, Material, Mesh, Node, PbrMetallicRoughness, Primitive, Sampler, Scene, Skin, Target, Texture, TextureInfo, percent_decode};
 use crate::image::{Feed, Source};
-use crate::scene::UNSURE_ALPHA;
+use crate::scene::{SHADE, UNSURE_ALPHA};
 use bytemuck::{NoUninit, cast_slice};
 use glam::{Mat4, Quat, Vec3};
 use serde_json::{Value, json};
@@ -21,6 +21,7 @@ const IMAGE_EXTENSIONS: [&str; 10] = ["png", "jpg", "jpeg", "tga", "webp", "bmp"
 pub struct Part {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    pub shades: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub colors: Vec<[f32; 4]>,
     pub joints: Vec<[u16; 4]>,
@@ -164,6 +165,9 @@ impl Builder {
             let mut add = |name: &str, accessor: usize| attributes.insert(name.to_string(), accessor);
             if !part.normals.is_empty() {
                 add("NORMAL", self.accessor(&part.normals, FLOAT, "VEC3"));
+            }
+            if !part.shades.is_empty() {
+                add(SHADE, self.accessor(&part.shades, FLOAT, "VEC3"));
             }
             if !part.uvs.is_empty() {
                 add("TEXCOORD_0", self.accessor(&part.uvs, FLOAT, "VEC2"));
