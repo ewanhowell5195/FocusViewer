@@ -156,7 +156,7 @@ fn apply(from: &Path, place: &Place, current: &Option<Choices>, update: bool, ne
         (Some(newer), ..) => Done { title: "FocusViewer is downgraded".into(), text: format!("Version {} has replaced version {newer}, and your settings are kept.", env!("CARGO_PKG_VERSION")) },
         (None, true, _) => Done { title: "FocusViewer is updated".into(), text: format!("Version {} is installed, and your settings are kept.", env!("CARGO_PKG_VERSION")) },
         (None, false, true) => Done { title: "FocusViewer settings are saved".into(), text: THUMBNAIL_CACHE.into() },
-        (None, false, false) => Done { title: "FocusViewer is installed".into(), text: THUMBNAIL_CACHE.into() },
+        (None, false, false) => Done { title: "FocusViewer is installed".into(), text: format!("Version {} is installed.", env!("CARGO_PKG_VERSION")) },
     };
     if installed.menu_declined {
         done.text += "\n\nAdmin access was declined, so Preview with FocusViewer is only under Show more options.";
@@ -177,18 +177,24 @@ fn set_up_in(from: &Path, place: &Place, interactive: bool) -> Result<Option<Set
         Some(choices) => choices.clone(),
         None => install::defaults(place)?,
     };
+    let saves = current.is_some() && !update && newer.is_none();
     if !interactive {
-        return apply(from, place, &current, update, &newer, &choices).map(Some);
+        let mut set_up = apply(from, place, &current, update, &newer, &choices)?;
+        if !saves {
+            set_up.done.text += &format!("\n\n{THUMBNAIL_CACHE}");
+        }
+        return Ok(Some(set_up));
     }
     let menu_approval = || if package::supported() { package::needs_admin(&place.folder).map(Some) } else { Ok(None) };
     let offer = Offer { installed: current.is_some(), update, newer: newer.clone(), new_menu: menu_approval()? };
     let mut current = current;
     let mut finished = None;
     setup::ask(&choices, &offer, |outcome| {
+        let installs = !saves && matches!(outcome, Outcome::Apply(_));
         let set_up = match outcome {
             Outcome::Apply(chosen) => {
                 let set_up = apply(from, place, &current, update, &newer, &chosen)?;
-                if current.is_some() && !update && newer.is_none() && !set_up.open_defaults {
+                if saves && !set_up.open_defaults {
                     current = Some(chosen);
                     return Ok(Applied::Saved { done: set_up.done, needs_admin: menu_approval()?.unwrap_or(false) });
                 }
@@ -201,7 +207,7 @@ fn set_up_in(from: &Path, place: &Place, interactive: bool) -> Result<Option<Set
         };
         let done = set_up.done.clone();
         finished = Some(SetUp { shown: true, ..set_up });
-        Ok(Applied::Finished(done))
+        Ok(if installs { Applied::Installed(done) } else { Applied::Finished(done) })
     })?;
     Ok(finished)
 }
@@ -417,7 +423,7 @@ mod tests {
         let defaults = install::defaults(place).unwrap();
         let done = set_up_in(from, place, false).unwrap().unwrap();
         assert_eq!(done.done.title, "FocusViewer is installed");
-        assert_eq!(done.done.text, THUMBNAIL_CACHE);
+        assert_eq!(done.done.text, format!("Version {} is installed.\n\n{THUMBNAIL_CACHE}", env!("CARGO_PKG_VERSION")));
         assert!(!done.open_defaults);
         assert_eq!(install::current(place).unwrap(), Some(defaults));
 
@@ -430,12 +436,12 @@ mod tests {
         assert_eq!(done.done, Done { title: "FocusViewer settings are saved".into(), text: THUMBNAIL_CACHE.into() });
         std::fs::write(from.join(LIBRARY), "a newer build").unwrap();
         let done = set_up_in(from, place, false).unwrap().unwrap();
-        assert_eq!(done.done, Done { title: "FocusViewer is updated".into(), text: format!("Version {} is installed, and your settings are kept.", env!("CARGO_PKG_VERSION")) });
+        assert_eq!(done.done, Done { title: "FocusViewer is updated".into(), text: format!("Version {} is installed, and your settings are kept.\n\n{THUMBNAIL_CACHE}", env!("CARGO_PKG_VERSION")) });
         let entry = wide(format!("{}\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FocusViewer", place.software));
         let version = wide("99.0.0");
         assert!(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(entry.as_ptr()), w!("DisplayVersion"), REG_SZ.0, Some(version.as_ptr() as _), version.len() as u32 * 2) }.is_ok());
         let done = set_up_in(from, place, false).unwrap().unwrap();
-        assert_eq!(done.done, Done { title: "FocusViewer is downgraded".into(), text: format!("Version {} has replaced version 99.0.0, and your settings are kept.", env!("CARGO_PKG_VERSION")) });
+        assert_eq!(done.done, Done { title: "FocusViewer is downgraded".into(), text: format!("Version {} has replaced version 99.0.0, and your settings are kept.\n\n{THUMBNAIL_CACHE}", env!("CARGO_PKG_VERSION")) });
         assert_eq!(install::newer_version(place).unwrap(), None);
         assert_eq!(install::current(place).unwrap(), Some(fewer));
         uninstall(place).unwrap();
@@ -455,11 +461,11 @@ mod tests {
         let done = set_up_in(from, place, false).unwrap().unwrap();
         assert!(done.open_defaults);
         assert_eq!(done.done.title, "FocusViewer is installed");
-        assert_eq!(done.done.text, format!("{THUMBNAIL_CACHE}\n\nYou picked another app to open .obj, .stl before, and Windows only lets you change that yourself. Default apps opens next so you can pick FocusViewer."));
+        assert_eq!(done.done.text, format!("Version {} is installed.\n\nYou picked another app to open .obj, .stl before, and Windows only lets you change that yourself. Default apps opens next so you can pick FocusViewer.\n\n{THUMBNAIL_CACHE}", env!("CARGO_PKG_VERSION")));
         std::fs::write(from.join(LIBRARY), "a newer build").unwrap();
         let done = set_up_in(from, place, false).unwrap().unwrap();
         assert!(!done.open_defaults, "an update with the same choices leaves Default apps closed");
-        assert_eq!(done.done, Done { title: "FocusViewer is updated".into(), text: format!("Version {} is installed, and your settings are kept.", env!("CARGO_PKG_VERSION")) });
+        assert_eq!(done.done, Done { title: "FocusViewer is updated".into(), text: format!("Version {} is installed, and your settings are kept.\n\n{THUMBNAIL_CACHE}", env!("CARGO_PKG_VERSION")) });
         uninstall(place).unwrap();
     }
 }

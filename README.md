@@ -18,7 +18,7 @@ You can also add Preview with FocusViewer to the right click menu, in the classi
 
 FocusViewer updates itself. When you open a model, it checks for a new release at most once a day. If there is one, it asks before installing it in the background, and the new version starts the next time you open FocusViewer. If you decline, it does not ask again until a newer release is out. To turn this off, run the installer again and untick Check for new versions automatically. To check straight away, press Check for updates in the settings.
 
-Explorer keeps the thumbnails it has already made. To replace them, clear Thumbnails in Disk Cleanup.
+Explorer keeps the thumbnails it has already made. FocusViewer offers to clear them after it installs or updates, and you can also clear Thumbnails in Disk Cleanup.
 
 ### Updating and changing settings
 

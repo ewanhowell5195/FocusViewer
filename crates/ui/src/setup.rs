@@ -37,6 +37,12 @@ pub const UPDATE_FAILED: &str = "Update failed";
 pub const FAILED: &str = "Setup failed";
 pub const UPDATED: &str = "FocusViewer is updated";
 pub const NEWER_INSTALLED: &str = "A newer version is already installed";
+pub const CLEAR_QUESTION: &str = "Explorer keeps the thumbnails it has already made. Do you want to clear them so it makes new ones?";
+pub const CLEAR_TEXT: &str = "Clear thumbnails";
+pub const KEEP_TEXT: &str = "Not now";
+pub const CLEARED: &str = "Thumbnails are cleared";
+pub const CLEARED_TEXT: &str = "Explorer makes new ones when you open a folder.";
+pub const CLEAR_FAILED: &str = "Thumbnails could not be cleared";
 
 pub const FIRST_FRAMES: &str = "first-frames";
 pub const TURN_ON_PNG: &str = "turn-on-png";
@@ -92,6 +98,10 @@ pub fn updated_text(version: &str) -> String {
     format!("Version {version} is installed. Open Settings again to see any new options.")
 }
 
+pub fn with_clear_question(text: &str) -> String {
+    format!("{text}\n\n{CLEAR_QUESTION}")
+}
+
 pub fn thumbnails_id(extension: &str) -> String {
     format!("thumbnails-{extension}")
 }
@@ -127,9 +137,10 @@ pub struct Form {
     pub version: &'static str,
 }
 
-pub trait Updates: Send {
+pub trait Tasks: Send {
     fn latest(&mut self) -> std::result::Result<Option<String>, String>;
     fn install(&mut self) -> std::result::Result<(), String>;
+    fn clear_thumbnails(&mut self) -> std::result::Result<(), String>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,6 +169,7 @@ pub struct Done {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Applied {
     Finished(Done),
+    Installed(Done),
     Saved { done: Done, needs_admin: bool },
 }
 
@@ -167,6 +179,7 @@ enum Work {
     Answer(Answer),
     Check,
     Install,
+    ClearThumbnails,
 }
 
 struct Request {
@@ -230,7 +243,7 @@ fn guarded<T>(work: impl FnOnce() -> std::result::Result<T, String>) -> std::res
     std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| Err(panic_text(panic)))
 }
 
-pub fn run<F>(form: Form, mut act: F, mut updates: impl Updates) -> Result<()>
+pub fn run<F>(form: Form, mut act: F, mut tasks: impl Tasks) -> Result<()>
 where
     F: FnMut(Answer) -> Outcome + Send,
 {
@@ -246,12 +259,16 @@ where
                         Box::new(move || report(outcome, applying))
                     }
                     Work::Check => {
-                        let found = guarded(|| updates.latest());
+                        let found = guarded(|| tasks.latest());
                         Box::new(move || offer(found))
                     }
                     Work::Install => {
-                        let installed = guarded(|| updates.install());
+                        let installed = guarded(|| tasks.install());
                         Box::new(move || installed_update(installed))
+                    }
+                    Work::ClearThumbnails => {
+                        let cleared = guarded(|| tasks.clear_thumbnails());
+                        Box::new(move || cleared_thumbnails(cleared))
                     }
                 };
                 let finished = Mutex::new(Some(reply));
@@ -762,7 +779,7 @@ fn installed_update(installed: std::result::Result<(), String>) -> Result<()> {
     match installed {
         Ok(()) => {
             let version = with_ui(|ui| Ok(ui.offered.take().expect("an update was offered before it was installed")))?;
-            report(Ok(Applied::Finished(Done { title: UPDATED.into(), text: updated_text(&version) })), false)
+            report(Ok(Applied::Installed(Done { title: UPDATED.into(), text: updated_text(&version) })), false)
         }
         Err(error) => {
             with_ui(|ui| set_working(ui, false))?;
@@ -770,6 +787,27 @@ fn installed_update(installed: std::result::Result<(), String>) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn cleared_thumbnails(cleared: std::result::Result<(), String>) -> Result<()> {
+    let done = match cleared {
+        Ok(()) => Done { title: CLEARED.into(), text: CLEARED_TEXT.into() },
+        Err(text) => Done { title: CLEAR_FAILED.into(), text },
+    };
+    report(Ok(Applied::Finished(done)), false)
+}
+
+fn offer_to_clear(done: &Done) -> Result<()> {
+    let question = dialog(&done.title, &with_clear_question(&done.text), Some(CLEAR_TEXT), KEEP_TEXT)?;
+    question.SetDefaultButton(ContentDialogButton::Primary)?;
+    question
+        .Closed(|_, closed| {
+            let accepted = closed.ok().is_ok_and(|closed| closed.Result().is_ok_and(|result| result == ContentDialogResult::Primary));
+            fail_on_error(if accepted { begin(Work::ClearThumbnails) } else { close() });
+        })?
+        .into_token();
+    question.ShowAsync()?;
+    Ok(())
 }
 
 fn close() -> Result<()> {
@@ -830,9 +868,10 @@ fn keep_open(ui: &Ui, needs_admin: bool) -> Result<()> {
 }
 
 fn report(outcome: Outcome, applying: bool) -> Result<()> {
+    let clears = matches!(outcome, Ok(Applied::Installed(_)));
     let (done, stays) = with_ui(|ui| {
         let (done, stays) = match outcome {
-            Ok(Applied::Finished(done)) => (done, false),
+            Ok(Applied::Finished(done) | Applied::Installed(done)) => (done, false),
             Ok(Applied::Saved { done, needs_admin }) => {
                 keep_open(ui, needs_admin)?;
                 (done, true)
@@ -847,6 +886,9 @@ fn report(outcome: Outcome, applying: bool) -> Result<()> {
         }
         Ok((done, stays))
     })?;
+    if clears {
+        return offer_to_clear(&done);
+    }
     let message = dialog(&done.title, &done.text, None, "OK")?;
     if !stays {
         message.Closed(|_, _| fail_on_error(close()))?.into_token();

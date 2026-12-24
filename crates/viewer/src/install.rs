@@ -300,7 +300,7 @@ pub fn defaults(place: &Place) -> Result<Choices> {
     Ok(Choices { thumbnails: with_thumbnails().collect(), first_frames: true, opening, classic_menu: true, new_menu: place.menu && package::supported(), start_menu: true, updates: true })
 }
 
-fn refresh_shell() {
+pub(crate) fn refresh_shell() {
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
 

@@ -17,12 +17,18 @@ fn done(title: &str, text: &str) -> Outcome {
     Ok(Applied::Finished(Done { title: title.into(), text: text.into() }))
 }
 
+fn installed() -> Outcome {
+    Ok(Applied::Installed(Done { title: DONE_TITLE.into(), text: DONE_TEXT.into() }))
+}
+
 fn saved(needs_admin: bool) -> Outcome {
     Ok(Applied::Saved { done: Done { title: DONE_TITLE.into(), text: DONE_TEXT.into() }, needs_admin })
 }
 
 const VERSION: &str = "1.2.3";
 const INSTALLED: &str = "installed the update";
+const LOCKED: &str = "the cache is locked";
+const CLEARED_CACHE: &str = "cleared the thumbnails";
 
 type Latest = Result<Option<&'static str>, &'static str>;
 
@@ -31,7 +37,7 @@ struct Fake {
     answers: PathBuf,
 }
 
-impl Updates for Fake {
+impl Tasks for Fake {
     fn latest(&mut self) -> Result<Option<String>, String> {
         self.latest.map(|found| found.map(String::from)).map_err(String::from)
     }
@@ -39,6 +45,11 @@ impl Updates for Fake {
     fn install(&mut self) -> Result<(), String> {
         std::fs::write(&self.answers, INSTALLED).unwrap();
         Ok(())
+    }
+
+    fn clear_thumbnails(&mut self) -> Result<(), String> {
+        std::fs::write(&self.answers, CLEARED_CACHE).unwrap();
+        if self.latest.is_err() { Err(LOCKED.into()) } else { Ok(()) }
     }
 }
 
@@ -560,6 +571,38 @@ fn a_finished_setup_shows_a_heading_and_a_description() {
 }
 
 #[test]
+fn an_install_can_leave_the_thumbnails_alone() {
+    let Some(session) = open_with("an_install_can_leave_the_thumbnails_alone", sample, installed()) else { return };
+    session.apply();
+    session.wait_until(DONE_TITLE, || session.named(DONE_TITLE));
+    assert_eq!((session.name("PrimaryButton"), session.name("CloseButton")), (CLEAR_TEXT.into(), KEEP_TEXT.into()));
+    session.dismiss(&with_clear_question(DONE_TEXT));
+    assert_eq!(session.finish(), applied(sample_picked()));
+}
+
+#[test]
+fn an_install_can_clear_the_thumbnails() {
+    let Some(session) = open_with("an_install_can_clear_the_thumbnails", sample, installed()) else { return };
+    session.apply();
+    session.wait_until(DONE_TITLE, || session.named(DONE_TITLE));
+    session.invoke("PrimaryButton");
+    session.wait_until(CLEARED, || session.named(CLEARED));
+    session.dismiss(CLEARED_TEXT);
+    assert_eq!(session.finish().as_deref(), Some(CLEARED_CACHE));
+}
+
+#[test]
+fn thumbnails_that_could_not_be_cleared_say_why() {
+    let Some(session) = open_updating("thumbnails_that_could_not_be_cleared_say_why", sample, installed(), Err("")) else { return };
+    session.apply();
+    session.wait_until(DONE_TITLE, || session.named(DONE_TITLE));
+    session.invoke("PrimaryButton");
+    session.wait_until(CLEAR_FAILED, || session.named(CLEAR_FAILED));
+    session.dismiss(LOCKED);
+    assert_eq!(session.finish().as_deref(), Some(CLEARED_CACHE));
+}
+
+#[test]
 fn a_failed_setup_says_why() {
     let Some(session) = open_with("a_failed_setup_says_why", sample, Err("the registry said no".into())) else { return };
     session.apply();
@@ -638,7 +681,7 @@ fn a_found_update_asks_first_then_installs() {
     session.wait_until(&title, || session.named(&title));
     session.invoke("PrimaryButton");
     session.wait_until(UPDATED, || session.named(UPDATED));
-    session.dismiss(&updated_text("9.9.9"));
+    session.dismiss(&with_clear_question(&updated_text("9.9.9")));
     assert_eq!(session.finish().as_deref(), Some(INSTALLED));
 }
 

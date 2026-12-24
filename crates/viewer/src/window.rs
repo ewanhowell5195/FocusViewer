@@ -104,6 +104,12 @@ enum Arrival {
     Loaded(u32, Result<Loaded>),
     Found(Result<Option<update::Release>>),
     Updated(Result<String>),
+    Cleared(Result<()>),
+}
+
+enum Question {
+    Update(update::Release),
+    ClearThumbnails(String),
 }
 
 struct Parcel(Arrival);
@@ -398,6 +404,16 @@ mod outside {
         crate::update::install(release)
     }
 
+    pub fn confirm_clearing(window: HWND, version: &str) -> Result<bool> {
+        use ui::setup::{CLEAR_TEXT, KEEP_TEXT, UPDATED, with_clear_question};
+        let message = || ui::message::Message { heading: UPDATED.into(), text: with_clear_question(&format!("Version {version} is installed and opens next time.")), primary: Some(CLEAR_TEXT.into()), close: KEEP_TEXT.into() };
+        Ok(ui::message::ask(Some(window.0), Some(1), message)?)
+    }
+
+    pub fn clear_thumbnails() -> Result<()> {
+        crate::cache::clear_thumbnails()
+    }
+
     pub fn decline_update(release: &crate::update::Release) -> Result<()> {
         crate::install::decline_update(&crate::install::Place::standard()?, &release.version)
     }
@@ -644,8 +660,8 @@ impl Viewer {
         self.redraw();
     }
 
-    fn arrived(&mut self) -> Option<update::Release> {
-        let mut offered = None;
+    fn arrived(&mut self) -> Option<Question> {
+        let mut question = None;
         while let Ok(Parcel(arrival)) = self.receiver.try_recv() {
             match arrival {
                 Arrival::Device(renderer) => match renderer.and_then(|renderer| Screen::new(*renderer, self.window)) {
@@ -658,13 +674,24 @@ impl Viewer {
                     Err(error) => self.fail("Direct3D could not start.", error),
                 },
                 Arrival::Found(found) => match found {
-                    Ok(release) => offered = release.or(offered),
+                    Ok(release) => question = release.map(Question::Update).or(question),
                     Err(error) => self.show_news(format!("FocusViewer could not check for updates: {error:#}"), NEWS_TIME),
                 },
                 Arrival::Updated(result) => {
                     let news = match result {
-                        Ok(version) => format!("FocusViewer {version} is installed and opens next time"),
+                        Ok(version) => {
+                            let news = format!("FocusViewer {version} is installed and opens next time");
+                            question = Some(Question::ClearThumbnails(version));
+                            news
+                        }
                         Err(error) => format!("FocusViewer could not update: {error:#}"),
+                    };
+                    self.show_news(news, NEWS_TIME);
+                }
+                Arrival::Cleared(result) => {
+                    let news = match result {
+                        Ok(()) => ui::setup::CLEARED.into(),
+                        Err(error) => format!("{}: {error:#}", ui::setup::CLEAR_FAILED),
                     };
                     self.show_news(news, NEWS_TIME);
                 }
@@ -701,7 +728,7 @@ impl Viewer {
             }
         }
         self.redraw();
-        offered
+        question
     }
 
     fn kind(&self) -> &'static str {
@@ -1537,12 +1564,24 @@ fn show_menu(cell: &RefCell<Viewer>, at: (i32, i32)) -> Result<()> {
     Ok(())
 }
 
-fn offer_update(cell: &RefCell<Viewer>, window: HWND, release: update::Release) {
+fn ask(cell: &RefCell<Viewer>, window: HWND, question: impl FnOnce() -> Result<bool>) -> Result<bool> {
     cell.borrow_mut().in_menu = true;
-    let answer = outside::confirm_update(window, &release.version);
+    let answer = question();
     cell.borrow_mut().in_menu = false;
     let _ = unsafe { InvalidateRect(Some(window), None, false) };
-    match answer {
+    answer
+}
+
+fn offer_to_clear(cell: &RefCell<Viewer>, window: HWND, version: &str) {
+    match ask(cell, window, || outside::confirm_clearing(window, version)) {
+        Ok(true) => cell.borrow().fetch(|| Arrival::Cleared(outside::clear_thumbnails())),
+        Ok(false) => {}
+        Err(error) => cell.borrow_mut().show_news(format!("FocusViewer could not ask about clearing thumbnails: {error:#}"), NEWS_TIME),
+    }
+}
+
+fn offer_update(cell: &RefCell<Viewer>, window: HWND, release: update::Release) {
+    match ask(cell, window, || outside::confirm_update(window, &release.version)) {
         Ok(true) => cell.borrow().fetch(move || {
             let installed = outside::install_update(&release);
             Arrival::Updated(installed.map(|()| release.version))
@@ -1609,9 +1648,11 @@ fn handle(cell: &RefCell<Viewer>, window: HWND, message: u32, wparam: WPARAM, lp
             let _ = unsafe { SetWindowPos(window, None, area.left, area.top, area.right - area.left, area.bottom - area.top, SWP_NOZORDER | SWP_NOACTIVATE) };
         }
         ARRIVED => {
-            let offered = cell.try_borrow_mut().ok()?.arrived();
-            if let Some(release) = offered {
-                offer_update(cell, window, release);
+            let question = cell.try_borrow_mut().ok()?.arrived();
+            match question {
+                Some(Question::Update(release)) => offer_update(cell, window, release),
+                Some(Question::ClearThumbnails(version)) => offer_to_clear(cell, window, &version),
+                None => {}
             }
         }
         WM_SETTINGCHANGE => cell.try_borrow_mut().ok()?.redraw(),
@@ -1758,6 +1799,8 @@ mod tests {
             pub static OFFERED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
             pub static ACCEPT_UPDATE: Cell<bool> = const { Cell::new(false) };
             pub static DECLINED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+            pub static CLEAR_OFFERS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+            pub static ACCEPT_CLEARING: Cell<bool> = const { Cell::new(false) };
         }
 
         pub fn reset() {
@@ -1771,6 +1814,8 @@ mod tests {
             OFFERED.take();
             ACCEPT_UPDATE.set(false);
             DECLINED.take();
+            CLEAR_OFFERS.take();
+            ACCEPT_CLEARING.set(false);
         }
 
         pub fn device() -> Result<Gpu> {
@@ -1800,6 +1845,15 @@ mod tests {
         }
 
         pub fn install_update(_: &crate::update::Release) -> Result<()> {
+            Ok(())
+        }
+
+        pub fn confirm_clearing(_: HWND, version: &str) -> Result<bool> {
+            CLEAR_OFFERS.with_borrow_mut(|offers| offers.push(version.to_string()));
+            Ok(ACCEPT_CLEARING.get())
+        }
+
+        pub fn clear_thumbnails() -> Result<()> {
             Ok(())
         }
 
@@ -2319,6 +2373,26 @@ mod tests {
         test.wait(installed);
         assert_eq!(outside::OFFERED.take(), ["9.9.9"]);
         assert!(outside::DECLINED.take().is_empty());
+    }
+
+    #[test]
+    fn an_installed_update_offers_to_clear_the_thumbnails() {
+        let test = Test::open("still.glb");
+        let updated = || Arrival::Updated(Ok("9.9.9".into()));
+        let cleared = |viewer: &Viewer| viewer.notes().iter().any(|note| note.text == ui::setup::CLEARED);
+        test.viewer().fetch(|| Arrival::Updated(Err(anyhow!("the download stopped"))));
+        test.wait(|viewer| viewer.notes().iter().any(|note| note.text == "FocusViewer could not update: the download stopped"));
+        assert!(outside::CLEAR_OFFERS.take().is_empty());
+        test.viewer().fetch(updated);
+        test.wait(|_| outside::CLEAR_OFFERS.with_borrow(|offers| !offers.is_empty()));
+        assert_eq!(outside::CLEAR_OFFERS.take(), ["9.9.9"]);
+        test.pump();
+        assert!(!cleared(&test.viewer()), "the thumbnails were cleared without a yes");
+        outside::ACCEPT_CLEARING.set(true);
+        test.viewer().fetch(updated);
+        test.wait(cleared);
+        test.viewer().fetch(|| Arrival::Cleared(Err(anyhow!("the cache is locked"))));
+        test.wait(|viewer| viewer.notes().iter().any(|note| note.text == "Thumbnails could not be cleared: the cache is locked"));
     }
 
     #[test]
