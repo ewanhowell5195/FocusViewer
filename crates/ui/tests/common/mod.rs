@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::StationsAndDesktops::{CreateDesktopW, DESKTOP_CONTROL_FLAGS, EnumDesktopWindows, HDESK, SetThreadDesktop};
@@ -102,11 +102,15 @@ pub fn automation() -> IUIAutomation {
 
 pub fn press(window: HWND, key: VIRTUAL_KEY) {
     let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-    unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(window, None), &mut info) }.unwrap();
-    let target = if info.hwndFocus.is_invalid() { window } else { info.hwndFocus };
+    let start = Instant::now();
+    while info.hwndFocus.is_invalid() || info.hwndFocus == window {
+        assert!(start.elapsed() < LIMIT, "nothing in the window took the keyboard");
+        std::thread::sleep(Duration::from_millis(5));
+        unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(window, None), &mut info) }.unwrap();
+    }
     unsafe {
-        PostMessageW(Some(target), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(1)).unwrap();
-        PostMessageW(Some(target), WM_KEYUP, WPARAM(key.0 as usize), LPARAM(0xc000_0001_u32 as isize)).unwrap();
+        PostMessageW(Some(info.hwndFocus), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(1)).unwrap();
+        PostMessageW(Some(info.hwndFocus), WM_KEYUP, WPARAM(key.0 as usize), LPARAM(0xc000_0001_u32 as isize)).unwrap();
     }
 }
 
