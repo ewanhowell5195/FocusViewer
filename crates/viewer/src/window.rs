@@ -938,7 +938,7 @@ impl Viewer {
             (true, None) => Look::Hot,
             _ => Look::Plain,
         };
-        BUTTONS.iter().enumerate().map(|(index, (command, text))| Button { place: self.button_place(index), text, look: look(*command) }).collect()
+        BUTTONS.iter().enumerate().map(|(index, (command, text))| Button { place: self.button_place(index), text, look: look(*command), accent: index == 0 }).collect()
     }
 
     fn hover(&mut self, at: Option<(i32, i32)>) {
@@ -970,7 +970,7 @@ impl Viewer {
         } else if self.source.is_none() {
             let size = client_size(self.window);
             let top = self.button_place(0)[3] + self.scaled(BUTTON_GAP);
-            notes.push(Note { place: Place::Under { middle: size.0 as f32 / 2.0, top, width: size.0 as f32 }, text: DROP_TEXT.into() });
+            notes.push(Note { place: Place::Hint { middle: size.0 as f32 / 2.0, top, width: size.0 as f32 }, text: DROP_TEXT.into() });
         }
         if let Some(news) = &self.news {
             notes.push(Note { place: Place::BottomRight, text: news.clone() });
@@ -1614,6 +1614,7 @@ fn handle(cell: &RefCell<Viewer>, window: HWND, message: u32, wparam: WPARAM, lp
                 offer_update(cell, window, release);
             }
         }
+        WM_SETTINGCHANGE => cell.try_borrow_mut().ok()?.redraw(),
         CHANGED => run(cell, Command::Reload),
         BACKDROP => {
             let mut viewer = cell.try_borrow_mut().ok()?;
@@ -2201,7 +2202,7 @@ mod tests {
             assert_eq!(viewer.checked(Command::Background), !viewer.dark);
         }
         assert_eq!(test.notes().iter().map(|note| note.text.as_str()).collect::<Vec<_>>(), [DROP_TEXT]);
-        assert_eq!(test.viewer().buttons().iter().map(|button| button.text).collect::<Vec<_>>(), ["Open a model", "Settings"]);
+        assert_eq!(test.viewer().buttons().iter().map(|button| (button.text, button.accent)).collect::<Vec<_>>(), [("Open a model", true), ("Settings", false)]);
         assert_eq!(test.settle(), 1);
         for key in [VK_R, VK_SPACE, VK_N, VK_I, VK_LEFT, VK_RIGHT, VK_F5] {
             test.key(key);

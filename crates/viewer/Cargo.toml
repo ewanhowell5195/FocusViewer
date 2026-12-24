@@ -33,6 +33,8 @@ features = [
   "ApplicationModel",
   "Foundation",
   "Management_Deployment",
+  "UI",
+  "UI_ViewManagement",
   "Win32_Foundation",
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",
