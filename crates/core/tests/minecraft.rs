@@ -101,6 +101,11 @@ fn face_uvs_and_flipbooks() {
     for (index, (offset, time)) in material.flipbook.iter().enumerate() {
         assert!(near(offset[0], 0.0) && near(offset[1], index as f32 * 0.25) && near(*time, 0.2), "{:?}", material.flipbook);
     }
+    assert!(!material.interpolate);
+    folder.write("assets/fvtest/textures/block/glow.png.mcmeta", json!({ "animation": { "frametime": 4, "interpolate": true } }).to_string());
+    let blended = folder.open("assets/fvtest/models/block/glow.json");
+    let blended = &blended.materials[blended.batches[0].material];
+    assert!(blended.interpolate && blended.flipbook == material.flipbook);
     let uvs: Vec<[f32; 2]> = scene.vertices.iter().map(|vertex| vertex.uv0).collect();
     assert!(uvs.iter().all(|uv| uv[0] <= 0.5 + 1e-4 && uv[1] <= 0.25 + 1e-4), "the uv is cropped to one frame: {uvs:?}");
     assert!(uvs.iter().any(|uv| near(uv[0], 0.5) && near(uv[1], 0.25)));

@@ -2,7 +2,7 @@ use crate::camera::{Camera, View};
 use crate::gltf::GuiLight;
 use crate::gpu::{Gpu, bytes_of, made};
 use crate::image::Pixels;
-use crate::scene::{Alpha, Batch, Material, Morph, Motion, SLOTS, Sampling, Scene, SkinVertex, Topology, Vertex, Wrap};
+use crate::scene::{Alpha, Batch, Material, Morph, Motion, SLOTS, Sampling, Scene, SkinVertex, TICKS_PER_SECOND, Topology, Vertex, Wrap};
 use anyhow::{Context, Result};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use rayon::prelude::*;
@@ -124,6 +124,9 @@ struct MaterialRow {
     flags: u32,
     second_uv: [u32; 8],
     uv_rows: [[f32; 4]; 10],
+    next_frame: [f32; 2],
+    frame_blend: f32,
+    pad: f32,
 }
 
 pub struct Quality {
@@ -205,8 +208,9 @@ pub fn cells(count: usize, size: (u32, u32), label: f32) -> Vec<Cell> {
 struct Surface {
     constants: ID3D11Buffer,
     flipbook: Vec<([f32; 2], f32)>,
+    interpolate: bool,
     row: MaterialRow,
-    frame: usize,
+    frame: Option<(usize, f32)>,
     maps: [Option<ID3D11ShaderResourceView>; SLOTS],
     samplers: [Option<ID3D11SamplerState>; SLOTS],
     alpha: Alpha,
@@ -477,8 +481,9 @@ fn surfaces(gpu: &Gpu, scene: &Scene, views: &[Option<ID3D11ShaderResourceView>]
             Ok(Surface {
                 constants,
                 flipbook: material.flipbook.clone(),
+                interpolate: material.interpolate,
                 row,
-                frame: usize::MAX,
+                frame: None,
                 maps: std::array::from_fn(|slot| texture(slot).and_then(|index| views[index].clone())),
                 samplers: std::array::from_fn(|slot| texture(slot).map(|index| samplers[&scene.textures[index].sampling].clone())),
                 alpha: material.alpha,
@@ -625,12 +630,14 @@ impl Model {
                 left < 0.0
             });
             let frame = frame.unwrap_or(surface.flipbook.len() - 1);
-            if frame == surface.frame {
+            let ([u, v], seconds) = surface.flipbook[frame];
+            let blend = if surface.interpolate { tick_blend(left + seconds, seconds) } else { 0.0 };
+            if surface.frame == Some((frame, blend)) {
                 continue;
             }
-            surface.frame = frame;
-            let [u, v] = surface.flipbook[frame].0;
-            let mut row = surface.row;
+            surface.frame = Some((frame, blend));
+            let [next_u, next_v] = surface.flipbook[(frame + 1) % surface.flipbook.len()].0;
+            let mut row = MaterialRow { next_frame: [next_u - u, next_v - v], frame_blend: blend, ..surface.row };
             for slot in 0..SLOTS {
                 if row.flags & (1 << slot) != 0 {
                     row.uv_rows[slot * 2][2] += u;
@@ -768,7 +775,15 @@ fn material_row(material: &Material) -> MaterialRow {
         flags,
         second_uv,
         uv_rows,
+        next_frame: [0.0; 2],
+        frame_blend: 0.0,
+        pad: 0.0,
     }
+}
+
+fn tick_blend(elapsed: f32, seconds: f32) -> f32 {
+    let ticks = (seconds * TICKS_PER_SECOND).round().max(1.0);
+    (elapsed * TICKS_PER_SECOND + 1e-3).floor().clamp(0.0, ticks - 1.0) / ticks
 }
 
 fn sampler(gpu: &Gpu, sampling: &Sampling) -> Result<ID3D11SamplerState> {

@@ -3,7 +3,7 @@ use crate::formats::builder::{Builder, Look, Part, extend, linear_color, surface
 use crate::formats::{facing, flag, floats, number, text, triple};
 use crate::gltf::{File, GuiLight};
 use crate::image::{Pixels, decode, encode_png};
-use crate::scene::FLIPBOOK;
+use crate::scene::{FLIPBOOK, TICKS_PER_SECOND};
 use anyhow::{Result, bail, ensure};
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec2, Vec3};
 use serde_json::{Map, Value, json};
@@ -137,7 +137,7 @@ struct Load {
     gui_parts: BTreeMap<usize, Part>,
     gui_light: Option<GuiLight>,
     missing_image: Option<usize>,
-    flipbooks: HashMap<usize, Vec<Value>>,
+    flipbooks: HashMap<usize, Value>,
     objs: HashMap<(String, Option<String>), Option<Rc<Obj>>>,
 }
 
@@ -151,11 +151,11 @@ fn frame_size(size: Vec2, animation: &Value) -> Vec2 {
     }
 }
 
-fn flipbook(size: Vec2, frame: Vec2, animation: &Value) -> Vec<Value> {
+fn frame_list(size: Vec2, frame: Vec2, animation: &Value) -> (u64, Vec<(u64, u64)>) {
     let columns = (size.x / frame.x).floor().max(1.0) as u64;
     let count = columns * (size.y / frame.y).floor().max(1.0) as u64;
     let ticks = animation.get("frametime").and_then(Value::as_u64).filter(|ticks| *ticks > 0).unwrap_or(1);
-    let frames: Vec<(u64, u64)> = match animation.get("frames").and_then(Value::as_array) {
+    let frames = match animation.get("frames").and_then(Value::as_array) {
         Some(list) => list
             .iter()
             .filter_map(|entry| match entry {
@@ -166,8 +166,13 @@ fn flipbook(size: Vec2, frame: Vec2, animation: &Value) -> Vec<Value> {
             .collect(),
         None => (0..count).map(|index| (index, ticks)).collect(),
     };
+    (columns, frames)
+}
+
+fn flipbook(size: Vec2, frame: Vec2, animation: &Value) -> Vec<Value> {
+    let (columns, frames) = frame_list(size, frame, animation);
     let step = frame / size;
-    frames.into_iter().map(|(index, time)| json!([(index % columns) as f32 * step.x, (index / columns) as f32 * step.y, time as f32 / 20.0])).collect()
+    frames.into_iter().map(|(index, time)| json!([(index % columns) as f32 * step.x, (index / columns) as f32 * step.y, time as f32 / TICKS_PER_SECOND])).collect()
 }
 
 fn sprite_path(id: &str) -> String {
@@ -431,7 +436,8 @@ impl Load {
                         let crop = frame_size(size, animation);
                         let frames = flipbook(size, crop, animation);
                         if frames.len() > 1 {
-                            self.flipbooks.insert(image, frames);
+                            let interpolate = flag(animation, "interpolate") == Some(true);
+                            self.flipbooks.insert(image, json!({ "frames": frames, "interpolate": interpolate }));
                         }
                         (crop / size).min(Vec2::ONE)
                     }
@@ -469,8 +475,8 @@ impl Load {
         }
         let mut material = surface(linear_color(tint.unwrap_or([1.0; 3])), 1.0, 0.0, ROUGHNESS);
         material.pbr_metallic_roughness.base_color_texture = Some(self.builder.texture(sprite.image, Look { nearest: true, ..Default::default() }));
-        if let Some(frames) = self.flipbooks.get(&sprite.image) {
-            extend(&mut material, FLIPBOOK, json!({ "frames": frames }));
+        if let Some(flipbook) = self.flipbooks.get(&sprite.image) {
+            extend(&mut material, FLIPBOOK, flipbook.clone());
         }
         material.double_sided = Some(false);
         material.alpha_mode = alpha.map(str::to_string);

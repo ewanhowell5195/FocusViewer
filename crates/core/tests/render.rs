@@ -661,6 +661,37 @@ fn flipbooks_step_through_their_frames() {
 }
 
 #[test]
+fn interpolated_flipbooks_blend_into_the_next_frame_each_tick() {
+    let (red, green) = ([200u8, 40, 0, 255], [40u8, 200, 100, 255]);
+    let strip: Vec<u8> = [red, green].iter().flat_map(|color| color.repeat(16 * 16)).collect();
+    let mut quad = Mesh::quad(1.0);
+    quad.uvs.iter_mut().for_each(|uv| uv[1] *= 0.5);
+    let mut renderer = renderer();
+    for interpolate in [true, false] {
+        let mut gltf = Gltf::default();
+        let texture = gltf.image(&strip, 16, 32);
+        let flipbook = json!({ "frames": [[0.0, 0.0, 0.2], [0.0, 0.5, 0.1]], "interpolate": interpolate });
+        let material = json!({ "pbrMetallicRoughness": { "baseColorTexture": { "index": texture } }, "extensions": { "KHR_materials_unlit": {}, "FOCUSVIEWER_flipbook": flipbook } });
+        gltf.place(&quad, material, [0.0; 3], [1.0; 3]);
+        let mut scene = gltf.scene();
+        let mut model = upload(&mut renderer, &mut scene);
+        let view = view(&model, &scene, (64, 64));
+        let mut shown = (0, 0.0);
+        for (tick, from, to, part) in [(0, red, green, 0.0), (1, red, green, 0.25), (3, red, green, 0.75), (4, green, red, 0.0), (5, green, red, 0.5), (6, red, green, 0.0)] {
+            let now = (i32::from(from == green), if interpolate { part } else { 0.0 });
+            assert_eq!(model.flip(&renderer.gpu, tick as f32 / 20.0 + 0.01).unwrap(), now != shown, "tick {tick}");
+            assert!(!model.flip(&renderer.gpu, tick as f32 / 20.0 + 0.04).unwrap(), "tick {tick} changed part way through");
+            shown = now;
+            let seen = draw(&mut renderer, &mut model, &view, &PLAIN, 1, (64, 64)).at(32, 32);
+            for channel in 0..3 {
+                let expected = from[channel] as f32 + (to[channel] as f32 - from[channel] as f32) * now.1;
+                assert!((seen[channel] as f32 - expected).abs() <= 1.5, "tick {tick}, channel {channel}: {seen:?}, expected {expected}");
+            }
+        }
+    }
+}
+
+#[test]
 fn still_textures_never_flip() {
     let mut renderer = renderer();
     let mut scene = open("still.glb");

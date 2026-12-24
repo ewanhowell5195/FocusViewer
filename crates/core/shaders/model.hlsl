@@ -65,6 +65,8 @@ cbuffer Material : register(b2) {
   uint4 secondUv;
   uint emissiveSecondUv;
   float4 uvRows[10];
+  float2 nextFrame;
+  float frameBlend;
 };
 
 cbuffer Shadow : register(b3) {
@@ -190,10 +192,24 @@ float2 pickUv(float4 uv, uint slot, uint second) {
   return float2(dot(uvRows[slot * 2].xyz, at), dot(uvRows[slot * 2 + 1].xyz, at));
 }
 
+float3 toSrgb(float3 c) {
+  return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1 / 2.4) - 0.055;
+}
+
+float3 toLinear(float3 c) {
+  return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+
 float4 baseAt(float4 uv) {
-  float4 color = baseColor;
-  if (flags & FLAG_BASE) color *= baseMap.Sample(baseSampler, pickUv(uv, 0, secondUv.x));
-  return color;
+  if (!(flags & FLAG_BASE)) return baseColor;
+  float2 at = pickUv(uv, 0, secondUv.x);
+  float4 color = baseMap.Sample(baseSampler, at);
+  if (frameBlend > 0) {
+    float4 next = baseMap.Sample(baseSampler, at + nextFrame);
+    color = lerp(float4(toSrgb(color.rgb), color.a), float4(toSrgb(next.rgb), next.a), frameBlend);
+    color.rgb = toLinear(color.rgb);
+  }
+  return baseColor * color;
 }
 
 void ps_shadow(Caster input) {
@@ -320,14 +336,6 @@ float3 mapNormal(Surface input, float3 normal, float3 position) {
   }
   float3 mapped = side * bump.x + above * bump.y + normal * bump.z;
   return dot(mapped, mapped) > 1e-8 ? normalize(mapped) : normal;
-}
-
-float3 toSrgb(float3 c) {
-  return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1 / 2.4) - 0.055;
-}
-
-float3 toLinear(float3 c) {
-  return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
 }
 
 float4 ps_model(Surface input, bool front : SV_IsFrontFace) : SV_Target {

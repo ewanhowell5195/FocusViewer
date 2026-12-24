@@ -116,6 +116,7 @@ pub struct Material {
     pub sides_given: bool,
     pub alpha: Alpha,
     pub flipbook: Vec<([f32; 2], f32)>,
+    pub interpolate: bool,
     pub textures: [Option<TextureRef>; SLOTS],
 }
 
@@ -570,6 +571,7 @@ impl Textures<'_> {
 }
 
 pub const FLIPBOOK: &str = "FOCUSVIEWER_flipbook";
+pub const TICKS_PER_SECOND: f32 = 20.0;
 
 fn flipbook(extension: &Value) -> Vec<([f32; 2], f32)> {
     let number = |value: &Value| value.as_f64().unwrap_or(0.0) as f32;
@@ -608,7 +610,8 @@ fn load_material(source: &gltf::Material, textures: &mut Textures) -> Result<Mat
         unlit: extension("KHR_materials_unlit").is_object(),
         double_sided: source.double_sided == Some(true),
         sides_given: source.double_sided.is_some(),
-        flipbook: flipbook(&source.extensions[FLIPBOOK]),
+        flipbook: flipbook(extension(FLIPBOOK)),
+        interpolate: extension(FLIPBOOK)["interpolate"] == true,
         alpha: match source.alpha_mode.as_deref() {
             Some("MASK") => Alpha::Mask,
             Some("BLEND" | UNSURE_ALPHA) => Alpha::Blend,
