@@ -8,7 +8,7 @@ use crate::{install, update};
 use crate::watch::Watch;
 use anyhow::{Result, anyhow};
 use glam::{Vec2, Vec3};
-use focusviewer::camera::{Camera, View, box_radius};
+use focusviewer::camera::{Camera, FOV, View, box_radius};
 use focusviewer::image::IMAGES;
 use focusviewer::picture::{Picture, Shot, meta_path};
 use focusviewer::render::{Background, Canvas, Model, Options, Quality, Renderer, Wire, Wireframe};
@@ -1349,8 +1349,9 @@ fn toggle_fullscreen(cell: &RefCell<Viewer>, window: HWND) {
     }
 }
 
-fn choices<T: PartialEq>(options: &[(T, &str)], current: T, first: usize) -> Vec<flyout::Entry> {
-    options.iter().enumerate().map(|(item, (value, label))| flyout::Entry::Command { id: first + item, label: label.to_string(), shortcut: String::new(), mark: Mark::Radio(*value == current), enabled: true }).collect()
+fn choices<T: PartialEq>(options: &[(T, &str)], current: T, default: Option<T>, first: usize) -> Vec<flyout::Entry> {
+    let named = |value: &T, label: &str| if default.as_ref() == Some(value) { format!("{label}*") } else { label.into() };
+    options.iter().enumerate().map(|(item, (value, label))| flyout::Entry::Command { id: first + item, label: named(value, label), shortcut: String::new(), mark: Mark::Radio(*value == current), enabled: true }).collect()
 }
 
 fn material_choices(grid: bool, grid_id: usize, names: &[String], hidden: &BTreeSet<String>) -> Vec<flyout::Entry> {
@@ -1378,8 +1379,8 @@ fn menu_entries(viewer: &Viewer) -> Vec<flyout::Entry> {
         previous = Some(group(index));
         let (label, shortcut) = (entry.label.to_string(), entry.shortcut.to_string());
         entries.push(match entry.command {
-            Command::Wider => flyout::Entry::Submenu { toggle: None, label, shortcut, entries: choices(&FIELDS, viewer.camera.fov, FIELD_ITEMS) },
-            Command::Wireframe => flyout::Entry::Submenu { toggle: Some(WIRE_TOGGLE), label, shortcut, entries: choices(&WIRES, viewer.wireframe, WIRE_ITEMS) },
+            Command::Wider => flyout::Entry::Submenu { toggle: None, label, shortcut, entries: choices(&FIELDS, viewer.camera.fov, Some(FOV), FIELD_ITEMS) },
+            Command::Wireframe => flyout::Entry::Submenu { toggle: Some(WIRE_TOGGLE), label, shortcut, entries: choices(&WIRES, viewer.wireframe, None, WIRE_ITEMS) },
             Command::Materials => flyout::Entry::Submenu { toggle: Some(index + 1), label, shortcut, entries: material_choices(viewer.materials, index + 1, names, &viewer.hidden) },
             command => {
                 let mark = if checkable(command) { Mark::Check(viewer.checked(command)) } else { Mark::Plain };
@@ -2591,7 +2592,7 @@ mod tests {
                 continue;
             }
             if entry.command == Command::Wider {
-                assert_eq!(labels(&item.sub), ["Orthographic", "15\u{b0}", "30\u{b0}", "45\u{b0}", "60\u{b0}", "90\u{b0}", "120\u{b0}", "150\u{b0}"]);
+                assert_eq!(labels(&item.sub), ["Orthographic", "15\u{b0}", "30\u{b0}*", "45\u{b0}", "60\u{b0}", "90\u{b0}", "120\u{b0}", "150\u{b0}"]);
                 assert_eq!(item.sub.iter().map(|field| field.id).collect::<Vec<_>>(), (FIELD_ITEMS..FIELD_ITEMS + FIELDS.len()).collect::<Vec<_>>());
                 continue;
             }
@@ -2638,7 +2639,7 @@ mod tests {
         assert!(test.notes().iter().any(|note| note.text == "FOV: 60\u{b0}"));
         let menu = MENUS.with_borrow(|menus| menus.last().cloned()).unwrap();
         let fields = &menu.iter().find(|item| item.text.starts_with("FOV\t")).unwrap().sub;
-        assert_eq!(fields.iter().map(|item| (item.text.as_str(), item.checked)).collect::<Vec<_>>()[..3], [("Orthographic", false), ("15\u{b0}", false), ("30\u{b0}", true)]);
+        assert_eq!(fields.iter().map(|item| (item.text.as_str(), item.checked)).collect::<Vec<_>>()[..3], [("Orthographic", false), ("15\u{b0}", false), ("30\u{b0}*", true)]);
         for _ in 0..4 {
             test.key(VK_OEM_6);
         }
