@@ -25,7 +25,7 @@ const PREVIEW_HOST: &str = "{6D2B5079-2F0B-48DD-AB7F-97CEC514D30B}";
 const PROGID: &str = "FocusViewer.Model";
 const NAME: &str = "FocusViewer";
 const START_MENU: &str = "start menu";
-const EDITED: [&str; 5] = ["mtl", "bbmodel", "json", "jem", "jpm"];
+const EDITED: [&str; 4] = ["bbmodel", "json", "jem", "jpm"];
 const HANDLERS: [(u64, &str); 7] = [(STREAM_THUMBNAIL, "thumbnails"), (FILE_THUMBNAIL, "thumbnails for models with other files"), (STREAM_PREVIEW, "preview"), (FILE_PREVIEW, "preview for images and models with other files"), (IMAGE_THUMBNAIL, "thumbnails for images"), (TEXTURE_THUMBNAIL, "thumbnails for textures"), (APP_THUMBNAIL, "thumbnails for the files an app opens")];
 
 pub enum Shared {
@@ -1038,7 +1038,7 @@ pub(crate) mod tests {
         let choices = defaults(place).unwrap();
         assert_eq!(choices.thumbnails.len(), FORMATS.len() + IMAGES.len());
         let left: Vec<&str> = FORMATS.iter().map(|format| format.extension).filter(|extension| !choices.opening.contains(extension)).collect();
-        assert_eq!(left, ["mtl", "bbmodel", "json", "jem", "jpm"]);
+        assert_eq!(left, ["bbmodel", "json", "jem", "jpm"]);
         assert!(choices.classic_menu && !choices.new_menu);
     }
 
