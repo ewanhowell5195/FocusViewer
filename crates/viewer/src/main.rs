@@ -382,12 +382,13 @@ mod tests {
             let base = std::env::temp_dir().join(format!("focusviewer-test-main{name}-{}", std::process::id()));
             let from = base.join("from");
             std::fs::create_dir_all(&from).unwrap();
+            std::fs::create_dir_all(base.join("start menu")).unwrap();
             for name in [PROGRAM, LIBRARY, MENU_LIBRARY].into_iter().chain(ui::runtime::FILES.iter().copied()) {
                 let file = from.join(name);
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                 std::fs::write(file, name).unwrap();
             }
-            let place = Place { software: format!("Software\\FocusViewerTestMain{name}{}", std::process::id()), folder: base.join("to"), menu: false };
+            let place = Place { software: format!("Software\\FocusViewerTestMain{name}{}", std::process::id()), folder: base.join("to"), start_menu: base.join("start menu"), menu: false };
             Self { base, from, place }
         }
     }

@@ -61,6 +61,7 @@ fn form(thumbnails: &[&str], opening: &[&str]) -> Form {
         first_frames: false,
         classic_menu: false,
         new_menu: Some(NewMenu { on: true, needs_admin: false }),
+        start_menu: true,
         updates: true,
         installed: false,
         update: false,
@@ -75,7 +76,7 @@ fn sample() -> Form {
 }
 
 fn sample_picked() -> Picked {
-    Picked { thumbnails: vec!["glb", "json"], first_frames: false, opening: vec!["obj"], classic_menu: false, new_menu: true, updates: true }
+    Picked { thumbnails: vec!["glb", "json"], first_frames: false, opening: vec!["obj"], classic_menu: false, new_menu: true, start_menu: true, updates: true }
 }
 
 struct Session {
@@ -258,6 +259,7 @@ fn shows_the_given_choices_and_applies_them() {
     session.open_tab(Tab::General);
     assert_eq!(session.ticked(CLASSIC), Some(false));
     assert_eq!(session.ticked(NEW_MENU), Some(true));
+    assert_eq!(session.ticked(START_MENU), Some(true));
     assert_eq!(session.ticked(UPDATES), Some(true));
     assert_eq!(session.name(APPLY), "Install");
     assert!(session.find(UNINSTALL).is_none());
@@ -282,20 +284,21 @@ fn everything_can_start_ticked() {
     assert_eq!(session.ticked(CLASSIC), Some(true));
     session.invoke(APPLY);
     session.dismiss(DONE_TITLE);
-    assert_eq!(session.finish(), applied(Picked { thumbnails: extensions(), first_frames: true, opening: openable(), classic_menu: true, new_menu: true, updates: true }));
+    assert_eq!(session.finish(), applied(Picked { thumbnails: extensions(), first_frames: true, opening: openable(), classic_menu: true, new_menu: true, start_menu: true, updates: true }));
 }
 
 #[test]
 fn everything_can_start_unticked() {
-    let Some(session) = open("everything_can_start_unticked", || Form { new_menu: Some(NewMenu { on: false, needs_admin: false }), updates: false, ..form(&[], &[]) }) else { return };
+    let Some(session) = open("everything_can_start_unticked", || Form { new_menu: Some(NewMenu { on: false, needs_admin: false }), start_menu: false, updates: false, ..form(&[], &[]) }) else { return };
     assert_eq!(session.ticked(&all_thumbnails_id(Tab::Models)), Some(false));
     assert_eq!(session.ticked(&all_opening_id(Tab::Models)), Some(false));
     session.open_tab(Tab::General);
     assert_eq!(session.ticked(NEW_MENU), Some(false));
+    assert_eq!(session.ticked(START_MENU), Some(false));
     assert_eq!(session.ticked(UPDATES), Some(false));
     session.invoke(APPLY);
     session.dismiss(DONE_TITLE);
-    assert_eq!(session.finish(), applied(Picked { thumbnails: vec![], first_frames: false, opening: vec![], classic_menu: false, new_menu: false, updates: false }));
+    assert_eq!(session.finish(), applied(Picked { thumbnails: vec![], first_frames: false, opening: vec![], classic_menu: false, new_menu: false, start_menu: false, updates: false }));
 }
 
 #[test]
@@ -355,17 +358,18 @@ fn clicked_boxes_are_what_gets_applied() {
     session.toggle(NEW_MENU);
     session.invoke(APPLY);
     session.dismiss(DONE_TITLE);
-    assert_eq!(session.finish(), applied(Picked { thumbnails: vec!["json", "png"], first_frames: true, opening: vec!["obj", "json"], classic_menu: true, new_menu: false, updates: true }));
+    assert_eq!(session.finish(), applied(Picked { thumbnails: vec!["json", "png"], first_frames: true, opening: vec!["obj", "json"], classic_menu: true, new_menu: false, start_menu: true, updates: true }));
 }
 
 #[test]
-fn updates_can_be_turned_off() {
-    let Some(session) = open("updates_can_be_turned_off", sample) else { return };
+fn the_start_menu_and_updates_can_be_turned_off() {
+    let Some(session) = open("the_start_menu_and_updates_can_be_turned_off", sample) else { return };
     session.open_tab(Tab::General);
+    session.toggle(START_MENU);
     session.toggle(UPDATES);
     session.invoke(APPLY);
     session.dismiss(DONE_TITLE);
-    assert_eq!(session.finish(), applied(Picked { updates: false, ..sample_picked() }));
+    assert_eq!(session.finish(), applied(Picked { start_menu: false, updates: false, ..sample_picked() }));
 }
 
 #[test]

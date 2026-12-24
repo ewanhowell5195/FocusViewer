@@ -26,6 +26,7 @@ pub const TURN_ON_PNG_TEXT: &str = "Turn on .png in the Images tab";
 pub const CLASSIC_TEXT: &str = "Preview with FocusViewer in the classic menu";
 pub const NEW_MENU_TEXT: &str = "Preview with FocusViewer in the Windows 11 menu";
 pub const NEW_MENU_ADMIN_TEXT: &str = "Preview with FocusViewer in the Windows 11 menu (asks for admin approval)";
+pub const START_MENU_TEXT: &str = "Add FocusViewer to the Start menu";
 pub const UPDATES_TEXT: &str = "Check for new versions automatically";
 pub const UNINSTALL_QUESTION: &str = "Uninstall FocusViewer?";
 pub const UNINSTALL_TEXT: &str = "FocusViewer and its settings are removed, and whatever handled these files before is put back.";
@@ -41,6 +42,7 @@ pub const FIRST_FRAMES: &str = "first-frames";
 pub const TURN_ON_PNG: &str = "turn-on-png";
 pub const CLASSIC: &str = "classic-menu";
 pub const NEW_MENU: &str = "new-menu";
+pub const START_MENU: &str = "start-menu";
 pub const UPDATES: &str = "updates";
 pub const APPLY: &str = "apply";
 pub const CANCEL: &str = "cancel";
@@ -115,6 +117,7 @@ pub struct Form {
     pub first_frames: bool,
     pub classic_menu: bool,
     pub new_menu: Option<NewMenu>,
+    pub start_menu: bool,
     pub updates: bool,
     pub installed: bool,
     pub update: bool,
@@ -135,6 +138,7 @@ pub struct Picked {
     pub opening: Vec<&'static str>,
     pub classic_menu: bool,
     pub new_menu: bool,
+    pub start_menu: bool,
     pub updates: bool,
 }
 
@@ -184,6 +188,7 @@ struct Ui {
     turn_on_png: HyperlinkButton,
     classic: CheckBox,
     new_menu: Option<CheckBox>,
+    start_menu: CheckBox,
     updates: CheckBox,
     apply: Button,
     cancel: Button,
@@ -501,6 +506,9 @@ fn launch() -> Result<()> {
         }
         None => None,
     };
+    section(general, "Start menu")?;
+    let start_menu = check_box(START_MENU, Some(&label(START_MENU_TEXT, None)?), form.start_menu)?;
+    add(general, &start_menu)?;
     section(general, "Updates")?;
     let updates = check_box(UPDATES, Some(&label(UPDATES_TEXT, None)?), form.updates)?;
     add(general, &updates)?;
@@ -580,7 +588,7 @@ fn launch() -> Result<()> {
     })?
     .into_token();
 
-    UI.set(Some(Ui { window: window.clone(), root, selector, pages, bodies, footer, scroll, columns, first_frames, turn_on_png, classic, new_menu, updates, apply, cancel, uninstall, busy, requests, working: false, area, version: form.version, newer: form.newer, offered: None }));
+    UI.set(Some(Ui { window: window.clone(), root, selector, pages, bodies, footer, scroll, columns, first_frames, turn_on_png, classic, new_menu, start_menu, updates, apply, cancel, uninstall, busy, requests, working: false, area, version: form.version, newer: form.newer, offered: None }));
     refresh()?;
     window.Activate()
 }
@@ -667,6 +675,7 @@ fn picked(ui: &Ui) -> Result<Picked> {
         opening: pick(true)?,
         classic_menu: ticked(&ui.classic)?,
         new_menu: ui.new_menu.as_ref().map(ticked).transpose()?.unwrap_or(false),
+        start_menu: ticked(&ui.start_menu)?,
         updates: ticked(&ui.updates)?,
     })
 }

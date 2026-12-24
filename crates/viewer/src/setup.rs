@@ -59,6 +59,7 @@ fn form(choices: &Choices, offer: &Offer) -> Form {
         first_frames: choices.first_frames,
         classic_menu: choices.classic_menu,
         new_menu: offer.new_menu.map(|needs_admin| NewMenu { on: choices.new_menu, needs_admin }),
+        start_menu: choices.start_menu,
         updates: choices.updates,
         installed: offer.installed,
         update: offer.update,
@@ -70,7 +71,7 @@ fn form(choices: &Choices, offer: &Offer) -> Form {
 
 fn outcome(answer: Answer) -> Outcome {
     match answer {
-        Answer::Apply(Picked { thumbnails, first_frames, opening, classic_menu, new_menu, updates }) => Outcome::Apply(Choices { thumbnails, first_frames, opening, classic_menu, new_menu, updates }),
+        Answer::Apply(Picked { thumbnails, first_frames, opening, classic_menu, new_menu, start_menu, updates }) => Outcome::Apply(Choices { thumbnails, first_frames, opening, classic_menu, new_menu, start_menu, updates }),
         Answer::Uninstall => Outcome::Uninstall,
     }
 }
@@ -99,7 +100,7 @@ mod tests {
     use super::*;
 
     fn some() -> Choices {
-        Choices { thumbnails: vec!["glb", "obj", "stl", "jpm", "png"], first_frames: true, opening: vec!["gltf", "fbx"], classic_menu: false, new_menu: true, updates: true }
+        Choices { thumbnails: vec!["glb", "obj", "stl", "jpm", "png"], first_frames: true, opening: vec!["gltf", "fbx"], classic_menu: false, new_menu: true, start_menu: true, updates: true }
     }
 
     #[test]
@@ -122,7 +123,7 @@ mod tests {
             assert_eq!(row.thumbnails, some().thumbnails.contains(&row.extension), "{}", row.extension);
         }
         assert!(form.first_frames && !form.classic_menu);
-        assert!(form.updates);
+        assert!(form.start_menu && form.updates);
         assert!(form.installed && !form.update);
         assert_eq!(form.newer.as_deref(), Some("99.0.0"));
         assert!(form.new_menu.is_some_and(|menu| menu.on && menu.needs_admin));
@@ -138,9 +139,9 @@ mod tests {
 
     #[test]
     fn picked_boxes_become_the_choices() {
-        let picked = Picked { thumbnails: vec!["fbx"], first_frames: true, opening: vec!["obj", "json"], classic_menu: true, new_menu: false, updates: false };
+        let picked = Picked { thumbnails: vec!["fbx"], first_frames: true, opening: vec!["obj", "json"], classic_menu: true, new_menu: false, start_menu: true, updates: false };
         let Outcome::Apply(choices) = outcome(Answer::Apply(picked)) else { panic!("expected Apply") };
-        assert_eq!(choices, Choices { thumbnails: vec!["fbx"], first_frames: true, opening: vec!["obj", "json"], classic_menu: true, new_menu: false, updates: false });
+        assert_eq!(choices, Choices { thumbnails: vec!["fbx"], first_frames: true, opening: vec!["obj", "json"], classic_menu: true, new_menu: false, start_menu: true, updates: false });
         assert!(matches!(outcome(Answer::Uninstall), Outcome::Uninstall));
     }
 }

@@ -6,6 +6,7 @@ mod json_view;
 mod overlay;
 mod screen;
 pub mod setup;
+mod shortcut;
 pub mod system;
 pub mod thumbnails;
 pub mod update;

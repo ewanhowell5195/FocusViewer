@@ -1,5 +1,6 @@
 use crate::handlers::*;
 use crate::package;
+use crate::shortcut;
 use crate::system::wide;
 use anyhow::{Context, Result, ensure};
 use focusviewer::formats::{FORMATS, Format};
@@ -26,6 +27,7 @@ const HANDLERS: [(u64, &str); 6] = [(STREAM_THUMBNAIL, "thumbnails"), (FILE_THUM
 pub struct Place {
     pub software: String,
     pub folder: PathBuf,
+    pub start_menu: PathBuf,
     pub menu: bool,
 }
 
@@ -36,6 +38,7 @@ pub struct Choices {
     pub opening: Vec<&'static str>,
     pub classic_menu: bool,
     pub new_menu: bool,
+    pub start_menu: bool,
     pub updates: bool,
 }
 
@@ -47,7 +50,7 @@ pub struct Installed {
 impl Place {
     pub fn standard() -> Result<Self> {
         let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
-        Ok(Self { software: "Software".into(), folder: Path::new(&local).join("Programs").join(NAME), menu: true })
+        Ok(Self { software: "Software".into(), folder: Path::new(&local).join("Programs").join(NAME), start_menu: shortcut::start_menu()?, menu: true })
     }
 
     fn classes(&self, key: &str) -> String {
@@ -109,6 +112,10 @@ impl Place {
 
     fn registered(&self) -> String {
         format!("{}\\RegisteredApplications", self.software)
+    }
+
+    pub fn shortcut(&self) -> PathBuf {
+        self.start_menu.join(format!("{NAME}.lnk"))
     }
 
     fn uninstall_entry(&self) -> String {
@@ -226,7 +233,7 @@ pub fn current(place: &Place) -> Result<Option<Choices>> {
     if !is_installed(place)? {
         return Ok(None);
     }
-    let mut choices = Choices { thumbnails: Vec::new(), first_frames: read_number(&place.own(), "FirstFrames")?.is_none_or(|value| value != 0), opening: Vec::new(), classic_menu: false, new_menu: place.menu && package::is_registered()?, updates: updates_on(place)? };
+    let mut choices = Choices { thumbnails: Vec::new(), first_frames: read_number(&place.own(), "FirstFrames")?.is_none_or(|value| value != 0), opening: Vec::new(), classic_menu: false, new_menu: place.menu && package::is_registered()?, start_menu: place.shortcut().is_file(), updates: updates_on(place)? };
     for format in &FORMATS {
         if read_text(&place.extension(format.extension), "")?.as_deref() == Some(PROGID) {
             choices.opening.push(format.extension);
@@ -285,7 +292,7 @@ pub(crate) fn checked_for_updates(place: &Place, at: SystemTime) -> Result<()> {
 
 pub fn defaults(place: &Place) -> Result<Choices> {
     let opening = extensions().filter(|extension| !EDITED.contains(extension)).collect();
-    Ok(Choices { thumbnails: with_thumbnails().collect(), first_frames: true, opening, classic_menu: true, new_menu: place.menu && package::supported(), updates: true })
+    Ok(Choices { thumbnails: with_thumbnails().collect(), first_frames: true, opening, classic_menu: true, new_menu: place.menu && package::supported(), start_menu: true, updates: true })
 }
 
 fn refresh_shell() {
@@ -519,6 +526,11 @@ pub fn install(from: &Path, place: &Place, choices: &Choices) -> Result<Installe
         }
     }
 
+    if choices.start_menu {
+        shortcut::create(&place.shortcut(), &place.folder.join(PROGRAM), "3D model viewer")?;
+    } else {
+        shortcut::remove(&place.shortcut())?;
+    }
     write_number(&place.own(), "Updates", choices.updates.into())?;
     write_number(&place.own(), "FirstFrames", choices.first_frames.into())?;
     write_text(&place.own(), "Offered", &with_thumbnails().collect::<Vec<_>>().join(","))?;
@@ -562,6 +574,7 @@ pub fn uninstall(place: &Place) -> Result<()> {
     }
     remove_tree(&place.classes(PROGID))?;
     remove_value(&place.registered(), NAME)?;
+    shortcut::remove(&place.shortcut())?;
     remove_tree(&place.own())?;
     remove_tree(&place.uninstall_entry())?;
     refresh_shell();
@@ -598,12 +611,13 @@ mod tests {
             let base = std::env::temp_dir().join(format!("focusviewer-test-{name}-{}", std::process::id()));
             let from = base.join("from");
             std::fs::create_dir_all(&from).unwrap();
+            std::fs::create_dir_all(base.join("start menu")).unwrap();
             for name in [PROGRAM, LIBRARY, MENU_LIBRARY].into_iter().chain(ui::runtime::FILES.iter().copied()) {
                 let file = from.join(name);
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                 std::fs::write(file, name).unwrap();
             }
-            let place = Place { software: software.clone(), folder: base.join("to"), menu: false };
+            let place = Place { software: software.clone(), folder: base.join("to"), start_menu: base.join("start menu"), menu: false };
             Self { software, base, from, place }
         }
     }
@@ -622,7 +636,7 @@ mod tests {
     }
 
     fn everything() -> Choices {
-        Choices { thumbnails: with_thumbnails().collect(), first_frames: false, opening: extensions().collect(), classic_menu: true, new_menu: false, updates: true }
+        Choices { thumbnails: with_thumbnails().collect(), first_frames: false, opening: extensions().collect(), classic_menu: true, new_menu: false, start_menu: true, updates: true }
     }
 
     #[test]
@@ -884,13 +898,28 @@ mod tests {
     }
 
     fn nothing() -> Choices {
-        Choices { thumbnails: Vec::new(), first_frames: false, opening: Vec::new(), classic_menu: false, new_menu: false, updates: true }
+        Choices { thumbnails: Vec::new(), first_frames: false, opening: Vec::new(), classic_menu: false, new_menu: false, start_menu: false, updates: true }
     }
 
     fn installed_library(place: &Place) -> PathBuf {
         let found = libraries(&place.folder).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         found.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn the_start_menu_shortcut_follows_the_choice_and_opens_the_program() {
+        let sandbox = Sandbox::new("shortcut");
+        let (from, place) = (&sandbox.from, &sandbox.place);
+        install(from, place, &everything()).unwrap();
+        assert!(current(place).unwrap().unwrap().start_menu);
+        let program = std::fs::canonicalize(place.folder.join(PROGRAM)).unwrap();
+        assert_eq!(std::fs::canonicalize(shortcut::target(&place.shortcut())).unwrap(), program);
+        install(from, place, &Choices { start_menu: false, ..everything() }).unwrap();
+        assert!(!place.shortcut().exists() && !current(place).unwrap().unwrap().start_menu);
+        install(from, place, &everything()).unwrap();
+        uninstall(place).unwrap();
+        assert!(!place.shortcut().exists());
     }
 
     #[test]
