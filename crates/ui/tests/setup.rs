@@ -64,6 +64,7 @@ fn form(thumbnails: &[&str], opening: &[&str]) -> Form {
         updates: true,
         installed: false,
         update: false,
+        newer: None,
         icon: None,
         version: VERSION,
     }
@@ -394,6 +395,7 @@ fn the_windows_11_box_is_missing_where_it_is_unsupported() {
 #[test]
 fn an_installed_copy_offers_save_and_uninstall() {
     let Some(session) = open("an_installed_copy_offers_save_and_uninstall", || Form { installed: true, ..sample() }) else { return };
+    assert_eq!(unsafe { session.root.CurrentName() }.unwrap().display().to_string(), "FocusViewer Setup 1.2.3");
     assert_eq!(session.name(APPLY), "Save");
     assert_eq!(session.name(UNINSTALL), "Uninstall");
 }
@@ -403,6 +405,38 @@ fn a_new_build_offers_update_and_uninstall() {
     let Some(session) = open("a_new_build_offers_update_and_uninstall", || Form { installed: true, update: true, ..sample() }) else { return };
     assert_eq!(session.name(APPLY), "Update");
     assert_eq!(session.name(UNINSTALL), "Uninstall");
+}
+
+fn older_form() -> Form {
+    Form { update: true, newer: Some("9.9.9".into()), ..installed_form() }
+}
+
+#[test]
+fn an_older_setup_warns_first_and_can_still_install() {
+    let Some(session) = open("an_older_setup_warns_first_and_can_still_install", older_form) else { return };
+    session.wait_until(NEWER_INSTALLED, || session.named(NEWER_INSTALLED));
+    assert!(session.named(&newer_text("9.9.9", VERSION)).is_some(), "the warning has no description");
+    session.invoke("PrimaryButton");
+    session.wait_until("the warning closing", || session.named(NEWER_INSTALLED).is_none().then_some(()));
+    assert_eq!(session.name(APPLY), "Downgrade");
+    session.invoke(APPLY);
+    session.dismiss(DONE_TITLE);
+    assert_eq!(session.finish(), applied(sample_picked()));
+}
+
+#[test]
+fn refusing_a_downgrade_changes_nothing() {
+    let Some(session) = open("refusing_a_downgrade_changes_nothing", older_form) else { return };
+    session.dismiss(NEWER_INSTALLED);
+    assert_eq!(session.finish(), None);
+}
+
+#[test]
+fn enter_does_not_downgrade_from_the_warning() {
+    let Some(session) = open("enter_does_not_downgrade_from_the_warning", older_form) else { return };
+    session.wait_until(NEWER_INSTALLED, || session.named(NEWER_INSTALLED));
+    session.key(VK_RETURN);
+    assert_eq!(session.finish(), None);
 }
 
 #[test]

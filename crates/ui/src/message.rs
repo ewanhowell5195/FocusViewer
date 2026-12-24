@@ -134,7 +134,7 @@ pub fn ask(owner: Option<*mut c_void>, icon: Option<u16>, message: impl FnOnce()
     if let Some(owner) = owner {
         let _ = unsafe { EnableWindow(owner, false) };
     }
-    reveal(&window, if message.primary.is_some() { &primary } else { &close })?;
+    reveal(&window, if message.primary.is_some() { &primary } else { &close }, || Ok(()))?;
     while !finished.load(Ordering::SeqCst) && next(&mut queued) {
         dispatch(&queued);
     }

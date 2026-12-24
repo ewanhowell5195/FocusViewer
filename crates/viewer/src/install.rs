@@ -261,6 +261,10 @@ pub fn previous_version(place: &Place) -> Result<Option<String>> {
     read_text(&place.uninstall_entry(), "DisplayVersion")
 }
 
+pub fn newer_version(place: &Place) -> Result<Option<String>> {
+    Ok(previous_version(place)?.filter(|installed| crate::update::newer(installed, env!("CARGO_PKG_VERSION"))))
+}
+
 pub fn new_formats(place: &Place) -> Result<Option<Vec<&'static str>>> {
     let Some(offered) = read_text(&place.own(), "Offered")? else { return Ok(None) };
     let offered: Vec<&str> = offered.split(',').collect();
@@ -747,6 +751,10 @@ mod tests {
         assert_eq!(new_formats(place).unwrap(), None);
         install(from, place, &everything()).unwrap();
         assert_eq!(previous_version(place).unwrap().as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        for (version, newer) in [(env!("CARGO_PKG_VERSION"), false), ("0.0.1", false), ("99.0.0", true)] {
+            write_text(&place.uninstall_entry(), "DisplayVersion", version).unwrap();
+            assert_eq!(newer_version(place).unwrap().as_deref(), newer.then_some(version));
+        }
         assert_eq!(new_formats(place).unwrap(), Some(Vec::new()));
         write_text(&place.own(), "Offered", "glb,gltf,obj").unwrap();
         let new = new_formats(place).unwrap().unwrap();

@@ -8,6 +8,7 @@ use ui::setup::{Answer, Done, Form, NewMenu, Picked, Row, Tab, Updates};
 pub struct Offer {
     pub installed: bool,
     pub update: bool,
+    pub newer: Option<String>,
     pub new_menu: Option<bool>,
 }
 
@@ -61,6 +62,7 @@ fn form(choices: &Choices, offer: &Offer) -> Form {
         updates: choices.updates,
         installed: offer.installed,
         update: offer.update,
+        newer: offer.newer.clone(),
         icon: Some(1),
         version: env!("CARGO_PKG_VERSION"),
     }
@@ -109,7 +111,7 @@ mod tests {
 
     #[test]
     fn the_form_shows_every_format_with_its_choices() {
-        let form = form(&some(), &Offer { installed: true, update: false, new_menu: Some(true) });
+        let form = form(&some(), &Offer { installed: true, update: false, newer: Some("99.0.0".into()), new_menu: Some(true) });
         let models = FORMATS.iter().map(|format| (format.extension, Some(some().opening.contains(&format.extension))));
         let expected: Vec<(&str, Option<bool>)> = models.chain(IMAGES.map(|extension| (extension, None))).collect();
         assert_eq!(form.rows.iter().map(|row| (row.extension, row.opening)).collect::<Vec<_>>(), expected);
@@ -122,13 +124,14 @@ mod tests {
         assert!(form.first_frames && !form.classic_menu);
         assert!(form.updates);
         assert!(form.installed && !form.update);
+        assert_eq!(form.newer.as_deref(), Some("99.0.0"));
         assert!(form.new_menu.is_some_and(|menu| menu.on && menu.needs_admin));
     }
 
     #[test]
     fn the_windows_11_box_follows_the_offer() {
-        assert!(form(&some(), &Offer { installed: false, update: false, new_menu: None }).new_menu.is_none());
-        let plain = form(&Choices { new_menu: false, ..some() }, &Offer { installed: false, update: true, new_menu: Some(false) });
+        assert!(form(&some(), &Offer { installed: false, update: false, newer: None, new_menu: None }).new_menu.is_none());
+        let plain = form(&Choices { new_menu: false, ..some() }, &Offer { installed: false, update: true, newer: None, new_menu: Some(false) });
         assert!(plain.new_menu.is_some_and(|menu| !menu.on && !menu.needs_admin));
         assert!(plain.update);
     }

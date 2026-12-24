@@ -22,7 +22,7 @@ Explorer keeps the thumbnails it has already made. To replace them, clear Thumbn
 
 ### Updating and changing settings
 
-Run the new `focusviewer.exe` and press Update. To change what FocusViewer handles, run it again, or press `Ctrl+,` in the viewer.
+Run the new `focusviewer.exe` and press Update. The title bar shows which version you are running, and it warns you if a newer one is already installed. To change what FocusViewer handles, run it again, or press `Ctrl+,` in the viewer.
 
 ### Uninstalling
 

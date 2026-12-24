@@ -16,7 +16,6 @@ unsafe trait IWindowNative: IUnknown {
     fn window_handle(&self, handle: *mut HWND) -> HRESULT;
 }
 
-pub const TITLE: &str = "FocusViewer Setup";
 pub const THUMBNAILS_HEADER: &str = "Thumbnails";
 pub const OPENING_HEADER: &str = "Opening";
 pub const MODELS_NOTE: &str = "Thumbnails covers the preview pane too.\nOpening makes FocusViewer the app that opens the file.";
@@ -36,6 +35,7 @@ pub const CHECK_FAILED: &str = "Update check failed";
 pub const UPDATE_FAILED: &str = "Update failed";
 pub const FAILED: &str = "Setup failed";
 pub const UPDATED: &str = "FocusViewer is updated";
+pub const NEWER_INSTALLED: &str = "A newer version is already installed";
 
 pub const FIRST_FRAMES: &str = "first-frames";
 pub const TURN_ON_PNG: &str = "turn-on-png";
@@ -63,6 +63,14 @@ pub fn all_thumbnails_id(tab: Tab) -> String {
 
 pub fn all_opening_id(tab: Tab) -> String {
     format!("all-opening-{tab:?}")
+}
+
+pub fn window_title(version: &str) -> String {
+    format!("FocusViewer Setup {version}")
+}
+
+pub fn newer_text(installed: &str, version: &str) -> String {
+    format!("Version {installed} is installed, and this is version {version}. If you continue, you will replace it with the older version.")
 }
 
 pub fn available_title(version: &str) -> String {
@@ -110,6 +118,7 @@ pub struct Form {
     pub updates: bool,
     pub installed: bool,
     pub update: bool,
+    pub newer: Option<String>,
     pub icon: Option<u16>,
     pub version: &'static str,
 }
@@ -184,6 +193,7 @@ struct Ui {
     working: bool,
     area: RectInt32,
     version: &'static str,
+    newer: Option<String>,
     offered: Option<String>,
 }
 
@@ -455,7 +465,7 @@ fn launch() -> Result<()> {
     Application::Current()?.SetResources(&XamlControlsResources::new()?)?;
     let (form, requests) = PENDING.take().expect("the setup form is set before the app starts");
     let window = Window::new()?;
-    let app_window = dress(&window, TITLE, form.icon)?;
+    let app_window = dress(&window, &window_title(form.version), form.icon)?;
 
     let selector = selector()?;
     let pages = Grid::new()?;
@@ -522,10 +532,11 @@ fn launch() -> Result<()> {
     ring.SetHeight(20.0)?;
     busy.SetIsActive(false)?;
     place(&bar, &busy, 0, 2)?;
-    let apply_text = match (form.update, form.installed) {
-        (true, _) => "Update",
-        (false, true) => "Save",
-        (false, false) => "Install",
+    let apply_text = match (&form.newer, form.update, form.installed) {
+        (Some(_), ..) => "Downgrade",
+        (None, true, _) => "Update",
+        (None, false, true) => "Save",
+        (None, false, false) => "Install",
     };
     let apply = button(APPLY, apply_text, Some(VirtualKey::Enter))?;
     element(&apply)?.SetStyle(&resource::<Style>("AccentButtonStyle")?)?;
@@ -569,7 +580,7 @@ fn launch() -> Result<()> {
     })?
     .into_token();
 
-    UI.set(Some(Ui { window: window.clone(), root, selector, pages, bodies, footer, scroll, columns, first_frames, turn_on_png, classic, new_menu, updates, apply, cancel, uninstall, busy, requests, working: false, area, version: form.version, offered: None }));
+    UI.set(Some(Ui { window: window.clone(), root, selector, pages, bodies, footer, scroll, columns, first_frames, turn_on_png, classic, new_menu, updates, apply, cancel, uninstall, busy, requests, working: false, area, version: form.version, newer: form.newer, offered: None }));
     refresh()?;
     window.Activate()
 }
@@ -760,6 +771,21 @@ fn ask_to_uninstall() -> Result<()> {
     Ok(())
 }
 
+fn warn_of_downgrade() -> Result<()> {
+    let (newer, version) = with_ui(|ui| Ok((ui.newer.clone(), ui.version)))?;
+    let Some(newer) = newer else { return Ok(()) };
+    let warning = dialog(NEWER_INSTALLED, &newer_text(&newer, version), Some("Continue"), "Cancel")?;
+    warning
+        .Closed(|_, closed| {
+            if !closed.ok().is_ok_and(|closed| closed.Result().is_ok_and(|result| result == ContentDialogResult::Primary)) {
+                fail_on_error(close());
+            }
+        })?
+        .into_token();
+    warning.ShowAsync()?;
+    Ok(())
+}
+
 fn report(outcome: Outcome) -> Result<()> {
     with_ui(|ui| {
         ui.working = false;
@@ -792,7 +818,7 @@ fn fit() -> Result<()> {
     let (area, apply) = with_ui(|ui| Ok((ui.area, ui.apply.clone())))?;
     let frame = resize(&app_window, wanted, scale, area)?;
     app_window.Move(PointInt32 { x: area.x + (area.width - frame.width) / 2, y: area.y + (area.height - frame.height) / 2 })?;
-    reveal(&window, &apply)
+    reveal(&window, &apply, warn_of_downgrade)
 }
 
 pub(crate) fn resize(app_window: &AppWindow, wanted: Size, scale: f64, area: RectInt32) -> Result<SizeInt32> {
@@ -806,13 +832,13 @@ pub(crate) fn resize(app_window: &AppWindow, wanted: Size, scale: f64, area: Rec
     app_window.Size()
 }
 
-pub(crate) fn reveal(window: &Window, focus: &Button) -> Result<()> {
+pub(crate) fn reveal(window: &Window, focus: &Button, then: fn() -> Result<()>) -> Result<()> {
     let (window, focus) = (window.clone(), focus.clone());
     let frames = AtomicU32::new(0);
     let revoker = CompositionTarget::Rendering(move |_, _| {
         if frames.fetch_add(1, Ordering::Relaxed) == 1 {
             RENDERING.take();
-            fail_on_error(hide(&window, false).and_then(|()| focus.cast::<UIElement>()?.Focus(FocusState::Programmatic)).map(|_| ()));
+            fail_on_error(hide(&window, false).and_then(|()| focus.cast::<UIElement>()?.Focus(FocusState::Programmatic)).and_then(|_| then()));
         }
     })?;
     RENDERING.set(Some(revoker));

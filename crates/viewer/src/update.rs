@@ -32,7 +32,7 @@ fn version_of(tag: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(version)
 }
 
-fn newer(version: &str, current: &str) -> bool {
+pub(crate) fn newer(version: &str, current: &str) -> bool {
     matches!((version_of(version), version_of(current)), (Some(version), Some(current)) if version > current)
 }
 
