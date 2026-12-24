@@ -21,6 +21,7 @@ const PREVIEW_SLOT: &str = "{8895B1C6-B41F-4C1C-A562-0D564250836F}";
 const PREVIEW_HOST: &str = "{6D2B5079-2F0B-48DD-AB7F-97CEC514D30B}";
 const PROGID: &str = "FocusViewer.Model";
 const NAME: &str = "FocusViewer";
+const START_MENU: &str = "start menu";
 const EDITED: [&str; 5] = ["mtl", "bbmodel", "json", "jem", "jpm"];
 const HANDLERS: [(u64, &str); 6] = [(STREAM_THUMBNAIL, "thumbnails"), (FILE_THUMBNAIL, "thumbnails for models with other files"), (STREAM_PREVIEW, "preview"), (FILE_PREVIEW, "preview for images and models with other files"), (IMAGE_THUMBNAIL, "thumbnails for images"), (TEXTURE_THUMBNAIL, "thumbnails for textures")];
 
@@ -239,15 +240,18 @@ pub fn current(place: &Place) -> Result<Option<Choices>> {
     if !is_installed(place)? {
         return Ok(None);
     }
-    let mut choices = Choices { thumbnails: Vec::new(), first_frames: read_number(&place.own(), "FirstFrames")?.is_none_or(|value| value != 0), opening: Vec::new(), classic_menu: false, new_menu: place.menu && package::is_registered()?, start_menu: place.shortcut().is_file(), updates: updates_on(place)? };
+    let offered = read_text(&place.own(), "Offered")?;
+    let new = |name: &str| offered.as_ref().is_some_and(|offered| offered.split(',').all(|known| known != name));
+    let mut choices = Choices { thumbnails: Vec::new(), first_frames: read_number(&place.own(), "FirstFrames")?.is_none_or(|value| value != 0), opening: Vec::new(), classic_menu: false, new_menu: place.menu && package::is_registered()?, start_menu: place.shortcut().is_file() || new(START_MENU), updates: updates_on(place)? };
     for format in &FORMATS {
-        if read_text(&place.extension(format.extension), "")?.as_deref() == Some(PROGID) {
+        let starts_on = new(format.extension) && !EDITED.contains(&format.extension);
+        if starts_on || read_text(&place.extension(format.extension), "")?.as_deref() == Some(PROGID) {
             choices.opening.push(format.extension);
         }
         choices.classic_menu |= read_text(&place.verb(format.extension), "")?.is_some();
     }
     for (extension, slot, _) in place.slots() {
-        if slot.ends_with(THUMBNAIL_SLOT) && read_text(&slot, "")?.is_some_and(|class| is_ours(&class)) {
+        if slot.ends_with(THUMBNAIL_SLOT) && (new(extension) || read_text(&slot, "")?.is_some_and(|class| is_ours(&class))) {
             choices.thumbnails.push(extension);
         }
     }
@@ -276,12 +280,6 @@ pub fn previous_version(place: &Place) -> Result<Option<String>> {
 
 pub fn newer_version(place: &Place) -> Result<Option<String>> {
     Ok(previous_version(place)?.filter(|installed| crate::update::newer(installed, env!("CARGO_PKG_VERSION"))))
-}
-
-pub fn new_formats(place: &Place) -> Result<Option<Vec<&'static str>>> {
-    let Some(offered) = read_text(&place.own(), "Offered")? else { return Ok(None) };
-    let offered: Vec<&str> = offered.split(',').collect();
-    Ok(Some(with_thumbnails().filter(|extension| !offered.contains(extension)).collect()))
 }
 
 pub fn field_of_view(place: &Place) -> Result<Option<u32>> {
@@ -540,7 +538,7 @@ pub fn install(from: &Path, place: &Place, choices: &Choices) -> Result<Installe
     }
     write_number(&place.own(), "Updates", choices.updates.into())?;
     write_number(&place.own(), "FirstFrames", choices.first_frames.into())?;
-    write_text(&place.own(), "Offered", &with_thumbnails().collect::<Vec<_>>().join(","))?;
+    write_text(&place.own(), "Offered", &with_thumbnails().chain([START_MENU]).collect::<Vec<_>>().join(","))?;
     let entry = place.uninstall_entry();
     write_text(&entry, "DisplayName", NAME)?;
     write_text(&entry, "DisplayVersion", env!("CARGO_PKG_VERSION"))?;
@@ -808,23 +806,44 @@ mod tests {
     }
 
     #[test]
-    fn an_install_leaves_its_version_and_formats_for_the_next_one() {
+    fn an_install_leaves_its_version_for_the_next_one() {
         let sandbox = Sandbox::new("previous");
         let (from, place) = (&sandbox.from, &sandbox.place);
         assert_eq!(previous_version(place).unwrap(), None);
-        assert_eq!(new_formats(place).unwrap(), None);
         install(from, place, &everything()).unwrap();
         assert_eq!(previous_version(place).unwrap().as_deref(), Some(env!("CARGO_PKG_VERSION")));
         for (version, newer) in [(env!("CARGO_PKG_VERSION"), false), ("0.0.1", false), ("99.0.0", true)] {
             write_text(&place.uninstall_entry(), "DisplayVersion", version).unwrap();
             assert_eq!(newer_version(place).unwrap().as_deref(), newer.then_some(version));
         }
-        assert_eq!(new_formats(place).unwrap(), Some(Vec::new()));
-        write_text(&place.own(), "Offered", "glb,gltf,obj").unwrap();
-        let new = new_formats(place).unwrap().unwrap();
-        assert!(new.contains(&"fbx") && new.contains(&"json") && new.contains(&"png") && !new.contains(&"glb") && !new.contains(&"obj"));
         uninstall(place).unwrap();
-        assert_eq!((previous_version(place).unwrap(), new_formats(place).unwrap()), (None, None));
+        assert_eq!(previous_version(place).unwrap(), None);
+    }
+
+    #[test]
+    fn an_update_turns_on_what_is_new_and_keeps_the_rest() {
+        let sandbox = Sandbox::new("newdefaults");
+        let (from, place) = (&sandbox.from, &sandbox.place);
+        let old = Choices { thumbnails: vec!["glb", "obj"], first_frames: true, opening: vec!["stl"], classic_menu: false, new_menu: false, start_menu: false, updates: false };
+        install(from, place, &old).unwrap();
+        assert_eq!(current(place).unwrap().unwrap(), old);
+
+        write_text(&place.own(), "Offered", &extensions().collect::<Vec<_>>().join(",")).unwrap();
+        remove_value(&place.own(), "FirstFrames").unwrap();
+        let updated = current(place).unwrap().unwrap();
+        assert_eq!(updated, Choices { thumbnails: ["glb", "obj"].into_iter().chain(IMAGES).collect(), start_menu: true, ..old.clone() });
+        install(from, place, &updated).unwrap();
+        assert!(place.shortcut().is_file());
+        assert_eq!(current(place).unwrap().unwrap(), updated);
+        install(from, place, &old).unwrap();
+        assert_eq!(current(place).unwrap().unwrap(), old, "what is turned off after that stays off");
+
+        let before_two_formats: Vec<_> = with_thumbnails().filter(|extension| !["fbx", "json"].contains(extension)).chain([START_MENU]).collect();
+        write_text(&place.own(), "Offered", &before_two_formats.join(",")).unwrap();
+        let updated = current(place).unwrap().unwrap();
+        assert!(["fbx", "json"].iter().all(|extension| updated.thumbnails.contains(extension)));
+        assert_eq!((updated.thumbnails.len(), updated.start_menu), (4, false));
+        assert!(updated.opening.contains(&"fbx") && updated.opening.contains(&"stl") && updated.opening.len() == 2);
     }
 
     #[test]
@@ -1024,7 +1043,7 @@ mod tests {
         text(entry.clone(), "DisplayIcon", &program);
         text(entry.clone(), "InstallLocation", &place.folder.display().to_string());
         text(entry.clone(), "UninstallString", &format!("\"{program}\" --uninstall"));
-        text(place.own(), "Offered", &FORMATS.iter().map(|format| format.extension).chain(IMAGES).collect::<Vec<_>>().join(","));
+        text(place.own(), "Offered", &FORMATS.iter().map(|format| format.extension).chain(IMAGES).chain(["start menu"]).collect::<Vec<_>>().join(","));
         let mut number = |key: String, name: &str, value: u32| {
             expected.entry(sandbox.relative(&key)).or_default().insert(name.to_string(), Value::Number(value));
         };
