@@ -5,7 +5,7 @@ use common::Folder;
 use focusviewer::render::thumbnail;
 use focusviewer::scene::Scene;
 use glam::{Mat4, Vec3};
-use render_kit::{PLAIN, Shot, draw, renderer, upload, view};
+use render_kit::{PLAIN, Shot, camera, draw, renderer, upload, view};
 use serde_json::json;
 
 const SIZE: u32 = 128;
@@ -77,6 +77,22 @@ fn the_viewer_keeps_its_own_lighting() {
     let folder = pack("inventory-viewer");
     let scene = folder.open("assets/fvtest/blockstates/white.json");
     assert_eq!(scene.gui, None);
+}
+
+#[test]
+fn undersides_are_only_a_little_darker_than_the_darkest_side() {
+    let folder = pack("viewer-underside");
+    folder.write("assets/fvtest/textures/block/white.png", common::solid_png(16, 16, [128, 128, 128, 255]));
+    let mut scene = folder.open("assets/fvtest/models/block/white.json");
+    let mut renderer = renderer();
+    let mut model = upload(&mut renderer, &mut scene);
+    let view = camera(&model, &scene, 32.0, -35.0, 1.0).view(1.0, model.center, model.radius);
+    let shot = draw(&mut renderer, &mut model, &view, &PLAIN, 4, (SIZE, SIZE));
+    let [under, side] = [Vec3::NEG_Y, Vec3::X].map(|face| {
+        let at = (view.projection * view.matrix).project_point3((scene.low + scene.high + face * (scene.high - scene.low)) / 2.0);
+        shot.at(((at.x + 1.0) / 2.0 * SIZE as f32) as u32, ((1.0 - at.y) / 2.0 * SIZE as f32) as u32)[1] as f32
+    });
+    assert!((side * 0.6..side).contains(&under), "the underside is {under} and the side is {side}");
 }
 
 #[test]

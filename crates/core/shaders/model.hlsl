@@ -268,6 +268,7 @@ static const float OCCLUSION_STRENGTH = 1.0;
 static const float OCCLUSION_RANGE = 0.2;
 static const uint OCCLUSION_TAPS = 6;
 static const float GROUND_STRENGTH = 0.45;
+static const float LIGHT_FROM_BELOW = 0.24;
 
 float groundOpen(float3 position) {
   float2 uv = float2(0.5 + (position.x - center.x) / (2 * groundSpan), 0.5 - (position.z - center.z) / (2 * groundSpan));
@@ -412,7 +413,7 @@ float4 ps_model(Surface input, bool front : SV_IsFrontFace) : SV_Target {
   float3 from = input.position + (smoothNormal * 1.6 + view * 0.4) * shadowTexel;
   float3 dx = ddx(input.position), dy = ddy(input.position);
 
-  float3 open = 0;
+  float3 open = LIGHT_FROM_BELOW * saturate(-litNormal.y);
   [loop] for (uint i = 0; i < lightCount; i++) {
     open += lights[i].color.rgb * saturate(dot(litNormal, lights[i].towards.xyz));
   }
