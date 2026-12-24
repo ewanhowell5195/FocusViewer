@@ -10,7 +10,7 @@ use viewer::setup::{self, Offer, Outcome, SETUP};
 use viewer::thumbnails::{SERVE, serve};
 use viewer::update::UPDATE;
 use ui::message::Message;
-use ui::setup::{Done, FAILED as SETUP_FAILED};
+use ui::setup::{Applied, Done, FAILED as SETUP_FAILED};
 use viewer::{Source, Viewer, system};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -180,11 +180,20 @@ fn set_up_in(from: &Path, place: &Place, interactive: bool) -> Result<Option<Set
     if !interactive {
         return apply(from, place, &current, update, &newer, &choices).map(Some);
     }
-    let new_menu = if package::supported() { Some(package::needs_admin(&place.folder)?) } else { None };
+    let menu_approval = || if package::supported() { package::needs_admin(&place.folder).map(Some) } else { Ok(None) };
+    let offer = Offer { installed: current.is_some(), update, newer: newer.clone(), new_menu: menu_approval()? };
+    let mut current = current;
     let mut finished = None;
-    setup::ask(&choices, &Offer { installed: current.is_some(), update, newer: newer.clone(), new_menu }, |outcome| {
+    setup::ask(&choices, &offer, |outcome| {
         let set_up = match outcome {
-            Outcome::Apply(chosen) => apply(from, place, &current, update, &newer, &chosen)?,
+            Outcome::Apply(chosen) => {
+                let set_up = apply(from, place, &current, update, &newer, &chosen)?;
+                if current.is_some() && !update && newer.is_none() && !set_up.open_defaults {
+                    current = Some(chosen);
+                    return Ok(Applied::Saved { done: set_up.done, needs_admin: menu_approval()?.unwrap_or(false) });
+                }
+                set_up
+            }
             Outcome::Uninstall => {
                 uninstall(place)?;
                 SetUp { done: uninstalled(), open_defaults: false, shown: false }
@@ -192,7 +201,7 @@ fn set_up_in(from: &Path, place: &Place, interactive: bool) -> Result<Option<Set
         };
         let done = set_up.done.clone();
         finished = Some(SetUp { shown: true, ..set_up });
-        Ok(done)
+        Ok(Applied::Finished(done))
     })?;
     Ok(finished)
 }

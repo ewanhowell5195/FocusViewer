@@ -14,8 +14,13 @@ const DONE_TITLE: &str = "Setup finished";
 const DONE_TEXT: &str = "Everything is in place.";
 
 fn done(title: &str, text: &str) -> Outcome {
-    Ok(Done { title: title.into(), text: text.into() })
+    Ok(Applied::Finished(Done { title: title.into(), text: text.into() }))
 }
+
+fn saved(needs_admin: bool) -> Outcome {
+    Ok(Applied::Saved { done: Done { title: DONE_TITLE.into(), text: DONE_TEXT.into() }, needs_admin })
+}
+
 const VERSION: &str = "1.2.3";
 const INSTALLED: &str = "installed the update";
 
@@ -108,7 +113,7 @@ fn open_updating(test: &str, form: fn() -> Form, outcome: Outcome, latest: Lates
             form(),
             |answer| {
                 std::fs::write(&answers, format!("{answer:?}")).unwrap();
-                outcome
+                outcome.clone()
             },
             fake,
         );
@@ -402,6 +407,34 @@ fn an_installed_copy_offers_save_and_uninstall() {
     assert_eq!(unsafe { session.root.CurrentName() }.unwrap().display().to_string(), "FocusViewer Setup 1.2.3");
     assert_eq!(session.name(APPLY), "Save");
     assert_eq!(session.name(UNINSTALL), "Uninstall");
+}
+
+#[test]
+fn saving_keeps_the_settings_open_for_more_changes() {
+    let form = || Form { new_menu: Some(NewMenu { on: true, needs_admin: true }), ..installed_form() };
+    let Some(session) = open_with("saving_keeps_the_settings_open_for_more_changes", form, saved(false)) else { return };
+    session.open_tab(Tab::General);
+    assert_eq!((session.name(CANCEL), session.name(NEW_MENU)), ("Cancel".into(), NEW_MENU_ADMIN_TEXT.into()));
+    session.invoke(APPLY);
+    session.dismiss(DONE_TITLE);
+    session.wait_until("the message closing", || session.named(DONE_TITLE).is_none().then_some(()));
+    assert_eq!((session.name(CANCEL), session.name(NEW_MENU)), ("Close".into(), NEW_MENU_TEXT.into()));
+    session.toggle(UPDATES);
+    session.invoke(APPLY);
+    session.dismiss(DONE_TITLE);
+    session.wait_until("the message closing", || session.named(DONE_TITLE).is_none().then_some(()));
+    session.invoke(CANCEL);
+    assert_eq!(session.finish(), applied(Picked { updates: false, ..sample_picked() }));
+}
+
+#[test]
+fn settings_that_could_not_be_saved_stay_open() {
+    let Some(session) = open_with("settings_that_could_not_be_saved_stay_open", installed_form, Err("the disk is full".into())) else { return };
+    session.invoke(APPLY);
+    session.dismiss(FAILED);
+    session.wait_until("the message closing", || session.named(FAILED).is_none().then_some(()));
+    session.invoke(CANCEL);
+    assert_eq!(session.finish(), applied(sample_picked()));
 }
 
 #[test]

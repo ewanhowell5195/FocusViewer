@@ -3,7 +3,7 @@ use crate::update::{self, Release};
 use anyhow::Result;
 use focusviewer::formats::FORMATS;
 use focusviewer::image::IMAGES;
-use ui::setup::{Answer, Done, Form, NewMenu, Picked, Row, Tab, Updates};
+use ui::setup::{Answer, Applied, Form, NewMenu, Picked, Row, Tab, Updates};
 
 pub struct Offer {
     pub installed: bool,
@@ -90,7 +90,7 @@ impl Updates for Updater {
     }
 }
 
-pub fn ask(choices: &Choices, offer: &Offer, act: impl FnOnce(Outcome) -> Result<Done> + Send) -> Result<()> {
+pub fn ask(choices: &Choices, offer: &Offer, mut act: impl FnMut(Outcome) -> Result<Applied> + Send) -> Result<()> {
     ui::setup::run(form(choices, offer), |answer| act(outcome(answer)).map_err(|error| format!("{error:#}")), Updater(None))?;
     Ok(())
 }

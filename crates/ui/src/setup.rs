@@ -154,7 +154,13 @@ pub struct Done {
     pub text: String,
 }
 
-pub type Outcome = std::result::Result<Done, String>;
+#[derive(Clone, Debug, PartialEq)]
+pub enum Applied {
+    Finished(Done),
+    Saved { done: Done, needs_admin: bool },
+}
+
+pub type Outcome = std::result::Result<Applied, String>;
 
 enum Work {
     Answer(Answer),
@@ -199,6 +205,7 @@ struct Ui {
     area: RectInt32,
     version: &'static str,
     newer: Option<String>,
+    saves: bool,
     offered: Option<String>,
 }
 
@@ -221,21 +228,20 @@ fn guarded<T>(work: impl FnOnce() -> std::result::Result<T, String>) -> std::res
     std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| Err(panic_text(panic)))
 }
 
-pub fn run<F>(form: Form, act: F, mut updates: impl Updates) -> Result<()>
+pub fn run<F>(form: Form, mut act: F, mut updates: impl Updates) -> Result<()>
 where
-    F: FnOnce(Answer) -> Outcome + Send,
+    F: FnMut(Answer) -> Outcome + Send,
 {
     crate::runtime::load()?;
     std::thread::scope(|scope| {
         let (requests, received) = mpsc::channel::<Request>();
         scope.spawn(move || {
-            let mut act = Some(act);
             while let Ok(request) = received.recv() {
                 let reply: Reply = match request.work {
                     Work::Answer(answer) => {
-                        let act = act.take().expect("setup is answered once");
+                        let applying = matches!(answer, Answer::Apply(_));
                         let outcome = guarded(|| act(answer));
-                        Box::new(move || report(outcome))
+                        Box::new(move || report(outcome, applying))
                     }
                     Work::Check => {
                         let found = guarded(|| updates.latest());
@@ -384,6 +390,10 @@ fn clicked(control: &impl Interface, action: impl Fn() -> Result<()> + Send + Sy
     Ok(())
 }
 
+fn new_menu_text(needs_admin: bool) -> &'static str {
+    if needs_admin { NEW_MENU_ADMIN_TEXT } else { NEW_MENU_TEXT }
+}
+
 fn heading(id: &str, text: &str) -> Result<CheckBox> {
     check_box(id, Some(&label(text, Some("BodyStrongTextBlockStyle"))?), false)
 }
@@ -503,7 +513,7 @@ fn launch() -> Result<()> {
     add(general, &classic)?;
     let new_menu = match &form.new_menu {
         Some(offer) => {
-            let check = check_box(NEW_MENU, Some(&label(if offer.needs_admin { NEW_MENU_ADMIN_TEXT } else { NEW_MENU_TEXT }, None)?), offer.on)?;
+            let check = check_box(NEW_MENU, Some(&label(new_menu_text(offer.needs_admin), None)?), offer.on)?;
             add(general, &check)?;
             Some(check)
         }
@@ -543,6 +553,7 @@ fn launch() -> Result<()> {
     ring.SetHeight(20.0)?;
     busy.SetIsActive(false)?;
     place(&bar, &busy, 0, 2)?;
+    let saves = form.installed && !form.update && form.newer.is_none();
     let apply_text = match (&form.newer, form.update, form.installed) {
         (Some(_), ..) => "Downgrade",
         (None, true, _) => "Update",
@@ -591,7 +602,7 @@ fn launch() -> Result<()> {
     })?
     .into_token();
 
-    UI.set(Some(Ui { window: window.clone(), root, selector, pages, bodies, footer, scroll, columns, first_frames, turn_on_png, classic, new_menu, start_menu, updates, apply, cancel, uninstall, busy, requests, working: false, area, version: form.version, newer: form.newer, offered: None }));
+    UI.set(Some(Ui { window: window.clone(), root, selector, pages, bodies, footer, scroll, columns, first_frames, turn_on_png, classic, new_menu, start_menu, updates, apply, cancel, uninstall, busy, requests, working: false, area, version: form.version, saves, newer: form.newer, offered: None }));
     refresh()?;
     window.Activate()
 }
@@ -738,7 +749,7 @@ fn installed_update(installed: std::result::Result<(), String>) -> Result<()> {
     match installed {
         Ok(()) => {
             let version = with_ui(|ui| Ok(ui.offered.take().expect("an update was offered before it was installed")))?;
-            report(Ok(Done { title: UPDATED.into(), text: updated_text(&version) }))
+            report(Ok(Applied::Finished(Done { title: UPDATED.into(), text: updated_text(&version) })), false)
         }
         Err(error) => {
             with_ui(|ui| set_working(ui, false))?;
@@ -798,18 +809,35 @@ fn warn_of_downgrade() -> Result<()> {
     Ok(())
 }
 
-fn report(outcome: Outcome) -> Result<()> {
-    with_ui(|ui| {
-        ui.working = false;
-        ui.busy.SetIsActive(false)?;
-        Ok(())
+fn keep_open(ui: &Ui, needs_admin: bool) -> Result<()> {
+    if let Some(check) = &ui.new_menu {
+        check.cast::<ContentControl>()?.SetContent(&label(new_menu_text(needs_admin), None)?)?;
+    }
+    ui.cancel.cast::<ContentControl>()?.SetContent(&PropertyValue::CreateString("Close")?)
+}
+
+fn report(outcome: Outcome, applying: bool) -> Result<()> {
+    let (done, stays) = with_ui(|ui| {
+        let (done, stays) = match outcome {
+            Ok(Applied::Finished(done)) => (done, false),
+            Ok(Applied::Saved { done, needs_admin }) => {
+                keep_open(ui, needs_admin)?;
+                (done, true)
+            }
+            Err(text) => (Done { title: FAILED.into(), text }, applying && ui.saves),
+        };
+        if stays {
+            set_working(ui, false)?;
+        } else {
+            ui.working = false;
+            ui.busy.SetIsActive(false)?;
+        }
+        Ok((done, stays))
     })?;
-    let (title, text) = match &outcome {
-        Ok(done) => (done.title.as_str(), done.text.as_str()),
-        Err(text) => (FAILED, text.as_str()),
-    };
-    let message = dialog(title, text, None, "OK")?;
-    message.Closed(|_, _| fail_on_error(close()))?.into_token();
+    let message = dialog(&done.title, &done.text, None, "OK")?;
+    if !stays {
+        message.Closed(|_, _| fail_on_error(close()))?.into_token();
+    }
     message.ShowAsync()?;
     Ok(())
 }
