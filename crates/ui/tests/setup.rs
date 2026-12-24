@@ -215,6 +215,11 @@ impl Session {
         self.wait(&shown);
     }
 
+    fn apply(&self) {
+        self.open_tab(Tab::General);
+        self.invoke(APPLY);
+    }
+
     fn name(&self, id: &str) -> String {
         unsafe { self.wait(id).CurrentName() }.unwrap().display().to_string()
     }
@@ -268,7 +273,7 @@ fn shows_the_given_choices_and_applies_them() {
     assert_eq!(session.ticked(UPDATES), Some(true));
     assert_eq!(session.name(APPLY), "Install");
     assert!(session.find(UNINSTALL).is_none());
-    session.invoke(APPLY);
+    session.apply();
     session.dismiss(DONE_TITLE);
     assert_eq!(session.finish(), applied(sample_picked()));
 }
@@ -287,7 +292,7 @@ fn everything_can_start_ticked() {
     assert!(session.find(TURN_ON_PNG).is_none());
     session.open_tab(Tab::General);
     assert_eq!(session.ticked(CLASSIC), Some(true));
-    session.invoke(APPLY);
+    session.apply();
     session.dismiss(DONE_TITLE);
     assert_eq!(session.finish(), applied(Picked { thumbnails: extensions(), first_frames: true, opening: openable(), classic_menu: true, new_menu: true, start_menu: true, updates: true }));
 }
@@ -301,7 +306,7 @@ fn everything_can_start_unticked() {
     assert_eq!(session.ticked(NEW_MENU), Some(false));
     assert_eq!(session.ticked(START_MENU), Some(false));
     assert_eq!(session.ticked(UPDATES), Some(false));
-    session.invoke(APPLY);
+    session.apply();
     session.dismiss(DONE_TITLE);
     assert_eq!(session.finish(), applied(Picked { thumbnails: vec![], first_frames: false, opening: vec![], classic_menu: false, new_menu: false, start_menu: false, updates: false }));
 }
@@ -326,7 +331,7 @@ fn column_headers_tick_and_clear_only_their_own_column() {
     session.open_tab(Tab::Minecraft);
     session.toggle(&all_opening_id(Tab::Minecraft));
     assert_eq!(session.ticked(&all_thumbnails_id(Tab::Minecraft)), None);
-    session.invoke(APPLY);
+    session.apply();
     session.dismiss(DONE_TITLE);
     assert_eq!(session.finish(), applied(Picked { thumbnails: vec!["obj", "json"], opening: openable(), ..sample_picked() }));
 }
@@ -344,7 +349,7 @@ fn the_minecraft_tab_can_turn_on_png() {
     session.toggle(&thumbnails_id("png"));
     session.open_tab(Tab::Minecraft);
     session.invoke(TURN_ON_PNG);
-    session.invoke(APPLY);
+    session.apply();
     session.dismiss(DONE_TITLE);
     assert_eq!(session.finish(), applied(Picked { thumbnails: vec!["glb", "json", "png"], ..sample_picked() }));
 }
@@ -361,7 +366,7 @@ fn clicked_boxes_are_what_gets_applied() {
     session.open_tab(Tab::General);
     session.toggle(CLASSIC);
     session.toggle(NEW_MENU);
-    session.invoke(APPLY);
+    session.apply();
     session.dismiss(DONE_TITLE);
     assert_eq!(session.finish(), applied(Picked { thumbnails: vec!["json", "png"], first_frames: true, opening: vec!["obj", "json"], classic_menu: true, new_menu: false, start_menu: true, updates: true }));
 }
@@ -372,7 +377,7 @@ fn the_start_menu_and_updates_can_be_turned_off() {
     session.open_tab(Tab::General);
     session.toggle(START_MENU);
     session.toggle(UPDATES);
-    session.invoke(APPLY);
+    session.apply();
     session.dismiss(DONE_TITLE);
     assert_eq!(session.finish(), applied(Picked { start_menu: false, updates: false, ..sample_picked() }));
 }
@@ -396,7 +401,7 @@ fn the_windows_11_box_is_missing_where_it_is_unsupported() {
     let Some(session) = open("the_windows_11_box_is_missing_where_it_is_unsupported", || Form { new_menu: None, ..sample() }) else { return };
     session.open_tab(Tab::General);
     assert!(session.find(NEW_MENU).is_none());
-    session.invoke(APPLY);
+    session.apply();
     session.dismiss(DONE_TITLE);
     assert_eq!(session.finish(), applied(Picked { new_menu: false, ..sample_picked() }));
 }
@@ -405,6 +410,7 @@ fn the_windows_11_box_is_missing_where_it_is_unsupported() {
 fn an_installed_copy_offers_save_and_uninstall() {
     let Some(session) = open("an_installed_copy_offers_save_and_uninstall", || Form { installed: true, ..sample() }) else { return };
     assert_eq!(unsafe { session.root.CurrentName() }.unwrap().display().to_string(), "FocusViewer Setup 1.2.3");
+    session.open_tab(Tab::General);
     assert_eq!(session.name(APPLY), "Save");
     assert_eq!(session.name(UNINSTALL), "Uninstall");
 }
@@ -415,12 +421,12 @@ fn saving_keeps_the_settings_open_for_more_changes() {
     let Some(session) = open_with("saving_keeps_the_settings_open_for_more_changes", form, saved(false)) else { return };
     session.open_tab(Tab::General);
     assert_eq!((session.name(CANCEL), session.name(NEW_MENU)), ("Cancel".into(), NEW_MENU_ADMIN_TEXT.into()));
-    session.invoke(APPLY);
+    session.apply();
     session.dismiss(DONE_TITLE);
     session.wait_until("the message closing", || session.named(DONE_TITLE).is_none().then_some(()));
     assert_eq!((session.name(CANCEL), session.name(NEW_MENU)), ("Close".into(), NEW_MENU_TEXT.into()));
     session.toggle(UPDATES);
-    session.invoke(APPLY);
+    session.apply();
     session.dismiss(DONE_TITLE);
     session.wait_until("the message closing", || session.named(DONE_TITLE).is_none().then_some(()));
     session.invoke(CANCEL);
@@ -430,7 +436,7 @@ fn saving_keeps_the_settings_open_for_more_changes() {
 #[test]
 fn settings_that_could_not_be_saved_stay_open() {
     let Some(session) = open_with("settings_that_could_not_be_saved_stay_open", installed_form, Err("the disk is full".into())) else { return };
-    session.invoke(APPLY);
+    session.apply();
     session.dismiss(FAILED);
     session.wait_until("the message closing", || session.named(FAILED).is_none().then_some(()));
     session.invoke(CANCEL);
@@ -440,6 +446,7 @@ fn settings_that_could_not_be_saved_stay_open() {
 #[test]
 fn a_new_build_offers_update_and_uninstall() {
     let Some(session) = open("a_new_build_offers_update_and_uninstall", || Form { installed: true, update: true, ..sample() }) else { return };
+    session.open_tab(Tab::General);
     assert_eq!(session.name(APPLY), "Update");
     assert_eq!(session.name(UNINSTALL), "Uninstall");
 }
@@ -455,8 +462,9 @@ fn an_older_setup_warns_first_and_can_still_install() {
     assert!(session.named(&newer_text("9.9.9", VERSION)).is_some(), "the warning has no description");
     session.invoke("PrimaryButton");
     session.wait_until("the warning closing", || session.named(NEWER_INSTALLED).is_none().then_some(()));
+    session.open_tab(Tab::General);
     assert_eq!(session.name(APPLY), "Downgrade");
-    session.invoke(APPLY);
+    session.apply();
     session.dismiss(DONE_TITLE);
     assert_eq!(session.finish(), applied(sample_picked()));
 }
@@ -500,8 +508,28 @@ fn escape_changes_nothing() {
 }
 
 #[test]
-fn enter_applies() {
-    let Some(session) = open("enter_applies", sample) else { return };
+fn the_button_goes_through_every_tab_before_it_applies() {
+    let Some(session) = open("the_button_goes_through_every_tab_before_it_applies", sample) else { return };
+    for next in [all_thumbnails_id(Tab::Images), all_thumbnails_id(Tab::Minecraft), UPDATES.into()] {
+        assert_eq!(session.name(APPLY), NEXT_TEXT);
+        session.invoke(APPLY);
+        session.wait(&next);
+    }
+    assert_eq!(session.name(APPLY), "Install");
+    session.open_tab(Tab::Models);
+    assert_eq!(session.name(APPLY), NEXT_TEXT);
+    session.apply();
+    session.dismiss(DONE_TITLE);
+    assert_eq!(session.finish(), applied(sample_picked()));
+}
+
+#[test]
+fn enter_goes_through_every_tab_then_applies() {
+    let Some(session) = open("enter_goes_through_every_tab_then_applies", sample) else { return };
+    for next in [all_thumbnails_id(Tab::Images), all_thumbnails_id(Tab::Minecraft), UPDATES.into()] {
+        session.key(VK_RETURN);
+        session.wait(&next);
+    }
     session.key(VK_RETURN);
     session.dismiss(DONE_TITLE);
     assert_eq!(session.finish(), applied(sample_picked()));
@@ -525,7 +553,7 @@ fn uninstall_asks_first() {
 #[test]
 fn a_finished_setup_shows_a_heading_and_a_description() {
     let Some(session) = open("a_finished_setup_shows_a_heading_and_a_description", sample) else { return };
-    session.invoke(APPLY);
+    session.apply();
     session.wait_until("the heading", || session.named(DONE_TITLE));
     session.dismiss(DONE_TEXT);
     assert_eq!(session.finish(), applied(sample_picked()));
@@ -534,7 +562,7 @@ fn a_finished_setup_shows_a_heading_and_a_description() {
 #[test]
 fn a_failed_setup_says_why() {
     let Some(session) = open_with("a_failed_setup_says_why", sample, Err("the registry said no".into())) else { return };
-    session.invoke(APPLY);
+    session.apply();
     session.wait_until("the failure title", || session.named("Setup failed"));
     session.dismiss("the registry said no");
     assert_eq!(session.finish(), applied(sample_picked()));

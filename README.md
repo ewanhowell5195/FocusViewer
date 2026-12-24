@@ -5,7 +5,7 @@ A fast, lightweight model viewer for Windows, with Explorer thumbnails and a pre
 ## Install
 
 1. Download `focusviewer.exe` from the [latest release](../../releases/latest)
-2. Run it, pick what FocusViewer should handle, and press Install
+2. Run it, pick what FocusViewer should handle, and press Install in the General tab
 
 FocusViewer needs Windows 10 or 11 on an x64 PC. The exe is not signed, so Windows may warn you before it runs. Press More info, then Run anyway.
 
@@ -22,7 +22,7 @@ Explorer keeps the thumbnails it has already made. To replace them, clear Thumbn
 
 ### Updating and changing settings
 
-Run the new `focusviewer.exe` and press Update. The title bar shows which version you are running, and it warns you if a newer one is already installed. To change what FocusViewer handles, run it again, or press `Ctrl+,` in the viewer.
+Run the new `focusviewer.exe` and press Update in the General tab. The title bar shows which version you are running, and it warns you if a newer one is already installed. To change what FocusViewer handles, run it again, or press `Ctrl+,` in the viewer.
 
 ### Uninstalling
 

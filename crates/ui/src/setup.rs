@@ -57,6 +57,7 @@ pub enum Tab {
     General,
 }
 
+pub const NEXT_TEXT: &str = "Next";
 pub const TABS: [Tab; 4] = [Tab::Models, Tab::Images, Tab::Minecraft, Tab::General];
 
 pub fn all_thumbnails_id(tab: Tab) -> String {
@@ -197,6 +198,7 @@ struct Ui {
     start_menu: CheckBox,
     updates: CheckBox,
     apply: Button,
+    apply_text: &'static str,
     cancel: Button,
     uninstall: Option<Button>,
     busy: ProgressRing,
@@ -560,7 +562,7 @@ fn launch() -> Result<()> {
         (None, false, true) => "Save",
         (None, false, false) => "Install",
     };
-    let apply = button(APPLY, apply_text, Some(VirtualKey::Enter))?;
+    let apply = button(APPLY, NEXT_TEXT, Some(VirtualKey::Enter))?;
     element(&apply)?.SetStyle(&resource::<Style>("AccentButtonStyle")?)?;
     place(&bar, &apply, 0, 3)?;
     let cancel = button(CANCEL, "Cancel", Some(VirtualKey::Escape))?;
@@ -584,7 +586,7 @@ fn launch() -> Result<()> {
     }
     clicked(&turn_on_png, ask_for_png)?;
     selector.SelectionChanged(|_, _| fail_on_error(show_page()))?.into_token();
-    apply.cast::<ButtonBase>()?.Click(|_, _| fail_on_error(apply_choices()))?.into_token();
+    apply.cast::<ButtonBase>()?.Click(|_, _| fail_on_error(advance()))?.into_token();
     cancel.cast::<ButtonBase>()?.Click(|_, _| fail_on_error(close()))?.into_token();
     if let Some(uninstall) = &uninstall {
         uninstall.cast::<ButtonBase>()?.Click(|_, _| fail_on_error(ask_to_uninstall()))?.into_token();
@@ -602,7 +604,7 @@ fn launch() -> Result<()> {
     })?
     .into_token();
 
-    UI.set(Some(Ui { window: window.clone(), root, selector, pages, bodies, footer, scroll, columns, first_frames, turn_on_png, classic, new_menu, start_menu, updates, apply, cancel, uninstall, busy, requests, working: false, area, version: form.version, saves, newer: form.newer, offered: None }));
+    UI.set(Some(Ui { window: window.clone(), root, selector, pages, bodies, footer, scroll, columns, first_frames, turn_on_png, classic, new_menu, start_menu, updates, apply, apply_text, cancel, uninstall, busy, requests, working: false, area, version: form.version, saves, newer: form.newer, offered: None }));
     refresh()?;
     window.Activate()
 }
@@ -639,17 +641,28 @@ fn open_tab(tab: Tab) -> Result<()> {
     selector.SetSelectedItem(&items.GetAt(at as u32)?)
 }
 
-fn show_page() -> Result<()> {
-    let (selector, bodies) = with_ui(|ui| Ok((ui.selector.clone(), ui.bodies.clone())))?;
+fn selected(selector: &SelectorBar) -> Result<Option<usize>> {
     let items: IVector<SelectorBarItem> = selector.Items()?.cast()?;
     let mut at = 0;
-    if !items.IndexOf(&selector.SelectedItem()?, &mut at)? {
-        return Ok(());
-    }
+    Ok(items.IndexOf(&selector.SelectedItem()?, &mut at)?.then_some(at as usize))
+}
+
+fn show_page() -> Result<()> {
+    let (selector, bodies, apply, apply_text) = with_ui(|ui| Ok((ui.selector.clone(), ui.bodies.clone(), ui.apply.clone(), ui.apply_text)))?;
+    let Some(at) = selected(&selector)? else { return Ok(()) };
     for (index, body) in bodies.iter().enumerate() {
-        body.cast::<UIElement>()?.SetVisibility(if index == at as usize { Visibility::Visible } else { Visibility::Collapsed })?;
+        body.cast::<UIElement>()?.SetVisibility(if index == at { Visibility::Visible } else { Visibility::Collapsed })?;
     }
-    Ok(())
+    let text = if at + 1 < TABS.len() { NEXT_TEXT } else { apply_text };
+    apply.cast::<ContentControl>()?.SetContent(&PropertyValue::CreateString(text)?)
+}
+
+fn advance() -> Result<()> {
+    let selector = with_ui(|ui| Ok(ui.selector.clone()))?;
+    match selected(&selector)?.and_then(|at| TABS.get(at + 1)) {
+        Some(next) => open_tab(*next),
+        None => apply_choices(),
+    }
 }
 
 fn ask_for_png() -> Result<()> {
