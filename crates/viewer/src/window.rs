@@ -9,14 +9,16 @@ use crate::watch::Watch;
 use anyhow::{Result, anyhow};
 use glam::{Vec2, Vec3};
 use focusviewer::camera::{Camera, View, box_radius};
-use focusviewer::render::{Background, Model, Options, Quality, Renderer, Wire, Wireframe};
+use focusviewer::image::IMAGES;
+use focusviewer::picture::{Picture, Shot, meta_path};
+use focusviewer::render::{Background, Canvas, Model, Options, Quality, Renderer, Wire, Wireframe};
 use focusviewer::scene::Scene;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::f32::consts::{PI, TAU};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -34,6 +36,7 @@ use windows::core::{BOOL, PCWSTR, w};
 
 const ARRIVED: u32 = WM_APP + 1;
 const CHANGED: u32 = WM_APP + 2;
+const BACKDROP: u32 = WM_APP + 3;
 const CLASS: PCWSTR = w!("FocusViewerView");
 const SAMPLES: u32 = 16;
 const SHADOW_BUDGET: usize = 40_000_000;
@@ -41,7 +44,9 @@ const SHADOW_BUDGET_SOFTWARE: usize = 2_000_000;
 const GLIDE: f32 = 0.22;
 const WHEEL: f32 = 2.0;
 const LABEL: f32 = 22.0;
+const FRAME: f32 = 12.0;
 const DOLLY: f32 = 0.01;
+
 const CLICK_SLACK: i32 = 4;
 const OCCLUDED_WAIT: u32 = 200;
 const MENU_FRAME: u32 = 16;
@@ -52,6 +57,8 @@ const MAX_PROBLEMS: usize = 4;
 
 const DARK: Background = Background { inner: [0.085, 0.088, 0.095], outer: [0.024, 0.025, 0.028] };
 const LIGHT: Background = Background { inner: [0.86, 0.87, 0.89], outer: [0.52, 0.53, 0.56] };
+const EXPLORER_DARK: COLORREF = COLORREF(0x191919);
+const EXPLORER_LIGHT: COLORREF = COLORREF(0xffffff);
 
 #[derive(Clone)]
 pub enum Source {
@@ -59,8 +66,25 @@ pub enum Source {
     Bytes(Arc<Vec<u8>>),
 }
 
+enum Loaded {
+    Scene(Box<Scene>),
+    Picture(Box<Picture>),
+}
+
 impl Source {
-    fn load(&self, swatches: bool) -> Result<Scene> {
+    fn image(&self) -> Option<&Path> {
+        let Source::File(path) = self else { return None };
+        path.extension().is_some_and(|extension| IMAGES.iter().any(|image| extension.eq_ignore_ascii_case(image))).then_some(path)
+    }
+
+    fn load(&self, swatches: bool) -> Result<Loaded> {
+        match self.image() {
+            Some(path) => Picture::open(path).map(|picture| Loaded::Picture(Box::new(picture))),
+            None => self.scene(swatches).map(|scene| Loaded::Scene(Box::new(scene))),
+        }
+    }
+
+    fn scene(&self, swatches: bool) -> Result<Scene> {
         match (self, swatches) {
             (Source::File(path), false) => Scene::open(path),
             (Source::File(path), true) => Scene::open_swatches(path),
@@ -72,7 +96,7 @@ impl Source {
 
 enum Arrival {
     Device(Result<Box<Renderer>>),
-    Scene(u32, Result<Box<Scene>>),
+    Loaded(u32, Result<Loaded>),
     Found(Result<Option<update::Release>>),
     Updated(Result<String>),
 }
@@ -163,7 +187,7 @@ const ENTRIES: [Entry; 19] = [
     entry(Command::Wider, "FOV", "[ and ]", VK_OEM_6),
     Entry { in_menu: false, ..entry(Command::Narrower, "Narrower FOV", "[", VK_OEM_4) },
     entry(Command::Background, "Light background", "B", VK_B),
-    entry(Command::Info, "Model details", "I", VK_I),
+    entry(Command::Info, "Details", "I", VK_I),
     Entry { ctrl: true, starts_group: true, ..entry(Command::Copy, "Copy image", "Ctrl+C", VK_C) },
     Entry { window_only: true, ..entry(Command::Fullscreen, "Full screen", "F11", VK_F11) },
     Entry { ctrl: true, window_only: true, ..entry(Command::Settings, "Settings...", "Ctrl+,", VK_OEM_COMMA) },
@@ -222,14 +246,22 @@ struct Shown {
     playing: bool,
 }
 
+struct Painted {
+    picture: Box<Picture>,
+    canvas: Canvas,
+    drawn: Option<Shot>,
+    playing: bool,
+}
+
 pub struct Viewer {
     window: HWND,
     embedded: bool,
     sender: Sender<Parcel>,
     receiver: Receiver<Parcel>,
     screen: Option<Screen>,
-    waiting: Option<Box<Scene>>,
+    waiting: Option<Loaded>,
     shown: Option<Shown>,
+    painted: Option<Painted>,
     source: Option<Source>,
     load: u32,
     loading: bool,
@@ -245,6 +277,7 @@ pub struct Viewer {
     sample: u32,
     ticked: Instant,
     dark: bool,
+    backdrop: Option<COLORREF>,
     floor: bool,
     wireframe: Option<Wire>,
     wire: Wire,
@@ -270,6 +303,26 @@ fn listed_names(scene: &Scene) -> Vec<String> {
 
 fn hidden_flags(names: &[String], hidden: &BTreeSet<String>) -> Vec<bool> {
     names.iter().map(|name| hidden.contains(name)).collect()
+}
+
+fn srgb(value: f32) -> f32 {
+    if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 }
+}
+
+fn is_dark(color: COLORREF) -> bool {
+    let [red, green, blue, _] = color.0.to_le_bytes();
+    red as u32 * 3 + green as u32 * 6 + (blue as u32) < 1280
+}
+
+fn picture_size(picture: &Picture) -> String {
+    format!("{} x {} pixels", picture.width, picture.height)
+}
+
+fn framed(size: (u32, u32), picture: (u32, u32), margin: f32) -> [f32; 4] {
+    let [across, down] = [size.0, size.1].map(|side| (side as f32 - margin * 2.0).max(1.0));
+    let scale = (across / picture.0 as f32).min(down / picture.1 as f32);
+    let [width, height] = [picture.0, picture.1].map(|side| (side as f32 * scale).round().max(1.0));
+    [((size.0 as f32 - width) / 2.0).round(), ((size.1 as f32 - height) / 2.0).round(), width, height]
 }
 
 fn grouped(value: usize) -> String {
@@ -313,6 +366,7 @@ mod outside {
     pub fn spawn(command: &mut std::process::Command) -> std::io::Result<()> {
         command.spawn().map(drop)
     }
+
 
     pub fn saved_fov() -> Result<f32> {
         let place = crate::install::Place::standard()?;
@@ -402,8 +456,16 @@ impl Viewer {
         }
     }
 
-    pub fn embed(parent: HWND, area: RECT, source: Source) -> Result<HWND> {
-        Self::create(Some(parent), WS_CHILD | WS_VISIBLE, (area.left, area.top, area.right - area.left, area.bottom - area.top), Some(source))
+    pub fn embed(parent: HWND, area: RECT, source: Source, backdrop: Option<COLORREF>) -> Result<HWND> {
+        let window = Self::create(Some(parent), WS_CHILD | WS_VISIBLE, (area.left, area.top, area.right - area.left, area.bottom - area.top), Some(source))?;
+        if let Some(cell) = unsafe { cell_of(window) } {
+            cell.borrow_mut().backdrop = backdrop;
+        }
+        Ok(window)
+    }
+
+    pub fn set_backdrop(window: HWND, color: COLORREF) -> windows::core::Result<()> {
+        unsafe { PostMessageW(Some(window), BACKDROP, WPARAM(color.0 as usize), LPARAM(0)) }
     }
 
     fn create(parent: Option<HWND>, style: WINDOW_STYLE, (x, y, width, height): (i32, i32, i32, i32), source: Option<Source>) -> Result<HWND> {
@@ -417,6 +479,7 @@ impl Viewer {
             screen: None,
             waiting: None,
             shown: None,
+            painted: None,
             source: None,
             load: 0,
             loading: false,
@@ -432,6 +495,7 @@ impl Viewer {
             sample: 0,
             ticked: Instant::now(),
             dark,
+            backdrop: None,
             floor: true,
             wireframe: None,
             wire: Wire::Front,
@@ -510,8 +574,8 @@ impl Viewer {
             return self.show_text(json);
         }
         self.fetch(move || {
-            let scene = catch_unwind(AssertUnwindSafe(|| source.load(swatches))).unwrap_or_else(|_| Err(anyhow!("the file is damaged in a way that could not be handled")));
-            Arrival::Scene(load, scene.map(Box::new))
+            let loaded = catch_unwind(AssertUnwindSafe(|| source.load(swatches))).unwrap_or_else(|_| Err(anyhow!("the file is damaged in a way that could not be handled")));
+            Arrival::Loaded(load, loaded)
         });
         self.redraw();
     }
@@ -528,6 +592,7 @@ impl Viewer {
     fn clear_model(&mut self) {
         self.remember_stance();
         self.shown = None;
+        self.painted = None;
         self.waiting = None;
         self.loading = false;
     }
@@ -589,13 +654,14 @@ impl Viewer {
                     };
                     self.show_news(news, NEWS_TIME);
                 }
-                Arrival::Scene(load, scene) if load == self.load => match scene {
-                    Ok(scene) => {
+                Arrival::Loaded(load, loaded) if load == self.load => match loaded {
+                    Ok(loaded) => {
                         self.close_text();
-                        self.waiting = Some(scene);
+                        self.waiting = Some(loaded);
                     }
                     Err(error) => {
                         self.close_text();
+                        let kind = self.kind();
                         let path = match &self.source {
                             Some(Source::File(path)) if self.watch.is_none() => Some(path.clone()),
                             _ => None,
@@ -603,22 +669,49 @@ impl Viewer {
                         if let Some(path) = path
                             && let Err(watching) = self.watch_files(vec![path])
                         {
-                            self.fail("This model could not be opened, and changes to it will not be picked up.", watching.context(error));
+                            self.fail(&format!("This {kind} could not be opened, and changes to it will not be picked up."), watching.context(error));
                         } else {
-                            self.fail("This model could not be opened.", error);
+                            self.fail(&format!("This {kind} could not be opened."), error);
                         }
                     }
                 },
-                Arrival::Scene(..) => {}
+                Arrival::Loaded(..) => {}
             }
         }
         if self.screen.is_some()
-            && let Some(scene) = self.waiting.take()
+            && let Some(loaded) = self.waiting.take()
         {
-            self.show(scene);
+            match loaded {
+                Loaded::Scene(scene) => self.show(scene),
+                Loaded::Picture(picture) => self.show_picture(picture),
+            }
         }
         self.redraw();
         offered
+    }
+
+    fn kind(&self) -> &'static str {
+        if self.source.as_ref().is_some_and(|source| source.image().is_some()) { "image" } else { "model" }
+    }
+
+    fn show_picture(&mut self, mut picture: Box<Picture>) {
+        self.clear_model();
+        if self.watch.is_none()
+            && let Some(path) = self.source.as_ref().and_then(Source::image).map(Path::to_path_buf)
+            && let Err(error) = self.watch_files(vec![meta_path(&path), path])
+        {
+            picture.problem = Some(format!("Changes on disk will not be picked up: {error:#}"));
+        }
+        let (Some(screen), Some(pixels)) = (&self.screen, picture.fresh.take()) else { return };
+        match Canvas::new(&screen.renderer.gpu, &pixels) {
+            Ok(canvas) => {
+                let playing = picture.animated();
+                self.show_title(Some(picture_size(&picture)));
+                self.painted = Some(Painted { picture, canvas, drawn: None, playing });
+                self.ticked = Instant::now();
+            }
+            Err(error) => self.fail("This image could not be shown.", error),
+        }
     }
 
     fn show(&mut self, mut scene: Box<Scene>) {
@@ -633,6 +726,7 @@ impl Viewer {
         }
         let Some(screen) = &self.screen else { return };
         self.shown = None;
+        self.painted = None;
         self.loading = false;
         let vertices = scene.vertices.len();
         let names = listed_names(&scene);
@@ -763,8 +857,17 @@ impl Viewer {
         let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
     }
 
-    fn background(&self) -> &'static Background {
-        if self.dark { &DARK } else { &LIGHT }
+    fn background(&self) -> Background {
+        if self.source.as_ref().is_some_and(|source| source.image().is_some()) {
+            let [red, green, blue, _] = self.behind_images().0.to_le_bytes();
+            return Background::flat([red, green, blue]);
+        }
+        if self.dark { DARK } else { LIGHT }
+    }
+
+    fn behind_images(&self) -> COLORREF {
+        let plain = if self.dark { EXPLORER_DARK } else { EXPLORER_LIGHT };
+        self.backdrop.filter(|color| is_dark(*color) == self.dark).unwrap_or(plain)
     }
 
     fn glide_to(&mut self, to: Camera) {
@@ -799,6 +902,13 @@ impl Viewer {
         }
         if let Some(news) = &self.news {
             notes.push(Note { place: Place::BottomRight, text: news.clone() });
+        }
+        if let Some(Painted { picture, .. }) = &self.painted {
+            if self.info {
+                let kind = if picture.animated() { "Animated" } else { "Still" };
+                notes.push(Note { place: Place::TopLeft, text: format!("{}\n{kind}", picture_size(picture)) });
+            }
+            notes.extend(picture.problem.iter().map(|problem| Note { place: Place::BottomLeft, text: problem.clone() }));
         }
         let Some(shown) = &self.shown else { return notes };
         if shown.model.cells > 0 {
@@ -840,8 +950,25 @@ impl Viewer {
         let Some(screen) = &mut self.screen else { return Ok(false) };
         screen.resize(size)?;
         let mut busy = self.glide.is_some();
-        match &mut self.shown {
-            Some(shown) => {
+        match (&mut self.shown, &mut self.painted) {
+            (_, Some(Painted { picture, canvas, drawn, playing })) => {
+                if *playing {
+                    picture.advance(elapsed);
+                    *playing = picture.animated();
+                }
+                if let Some(pixels) = picture.fresh.take() {
+                    canvas.replace(&screen.renderer.gpu, &pixels);
+                    *drawn = None;
+                }
+                let shot = picture.shot();
+                if self.sample == 0 || *drawn != Some(shot) {
+                    screen.renderer.draw_picture(canvas, &shot, framed(size, (picture.width, picture.height), FRAME * dpi / 96.0), size)?;
+                    *drawn = Some(shot);
+                    self.sample = SAMPLES;
+                }
+                busy |= *playing;
+            }
+            (Some(shown), None) => {
                 let Shown { scene, model, clip, time, flipped, playing, .. } = shown;
                 if *playing && let Some(running) = scene.rig.clips.get(*clip) {
                     *time = (*time + elapsed) % running.duration.max(1e-3);
@@ -869,9 +996,9 @@ impl Viewer {
                 }
                 busy |= *playing || !model.shadows_ready() || self.sample < SAMPLES;
             }
-            None => screen.renderer.blank(size)?,
+            (None, None) => screen.renderer.blank(size)?,
         }
-        let visible = screen.present(background, &notes, dpi, self.dark)?;
+        let visible = screen.present(&background, &notes, dpi, self.dark)?;
         match next_frame(busy, visible, self.in_menu) {
             Some(Next::Now) => {
                 let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
@@ -894,6 +1021,7 @@ impl Viewer {
         }
         self.lost_at = Some(Instant::now());
         self.shown = None;
+        self.painted = None;
         self.screen = None;
         self.start_device();
         if let Some(source) = self.source.clone() {
@@ -904,8 +1032,8 @@ impl Viewer {
 
     fn paint_plain(&self) {
         let background = self.background();
-        let encode = |channel: usize| ((background.inner[channel] + background.outer[channel]) / 2.0).powf(1.0 / 2.2) * 255.0;
-        let (red, green, blue) = (encode(0) as u32, encode(1) as u32, encode(2) as u32);
+        let encode = |channel: usize| (srgb((background.inner[channel] + background.outer[channel]) / 2.0) * 255.0).round() as u32;
+        let (red, green, blue) = (encode(0), encode(1), encode(2));
         unsafe {
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(self.window, &mut paint);
@@ -1019,8 +1147,8 @@ impl Viewer {
     fn copy(&mut self) -> Result<()> {
         let size = client_size(self.window);
         let background = self.background();
-        if let (Some(screen), true) = (&mut self.screen, self.shown.is_some()) {
-            outside::copy_image(self.window, &screen.renderer.capture(Some(background))?, size)?;
+        if let (Some(screen), true) = (&mut self.screen, self.shown.is_some() || self.painted.is_some()) {
+            outside::copy_image(self.window, &screen.renderer.capture(Some(&background))?, size)?;
         }
         Ok(())
     }
@@ -1030,6 +1158,13 @@ impl Viewer {
     }
 
     fn offers(&self, command: Command) -> bool {
+        if let Some(painted) = &self.painted {
+            return match command {
+                Command::Play => painted.picture.animated(),
+                Command::Reset | Command::NextClip | Command::Floor | Command::Wireframe | Command::Invert | Command::Materials | Command::Wider | Command::Narrower => false,
+                _ => true,
+            };
+        }
         match command {
             Command::Previous | Command::Next => matches!(self.source, Some(Source::File(_))),
             Command::Reload => self.source.is_some(),
@@ -1043,7 +1178,7 @@ impl Viewer {
 
     fn checked(&self, command: Command) -> bool {
         match command {
-            Command::Play => self.shown.as_ref().is_some_and(|shown| shown.playing),
+            Command::Play => self.shown.as_ref().is_some_and(|shown| shown.playing) || self.painted.as_ref().is_some_and(|painted| painted.playing),
             Command::Floor => self.floor,
             Command::Wireframe => self.wireframe.is_some(),
             Command::Invert => self.invert,
@@ -1076,6 +1211,9 @@ impl Viewer {
                     } else {
                         shown.playing = !shown.playing;
                     }
+                }
+                if let Some(painted) = &mut self.painted {
+                    painted.playing = !painted.playing;
                 }
                 self.ticked = Instant::now();
             }
@@ -1403,6 +1541,11 @@ fn handle(cell: &RefCell<Viewer>, window: HWND, message: u32, wparam: WPARAM, lp
             }
         }
         CHANGED => run(cell, Command::Reload),
+        BACKDROP => {
+            let mut viewer = cell.try_borrow_mut().ok()?;
+            viewer.backdrop = Some(COLORREF(wparam.0 as u32));
+            viewer.redraw();
+        }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN => {
             let modified = wparam.0 as u32 & (MK_CONTROL | MK_SHIFT).0 != 0;
             let grip = match message {
@@ -1673,7 +1816,7 @@ mod tests {
 
     fn host(source: Source) -> (HWND, HWND) {
         let parent = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_OVERLAPPED, 0, 0, 320, 240, None, None, None, None) }.unwrap();
-        let window = Viewer::embed(parent, RECT { left: 0, top: 0, right: 300, bottom: 200 }, source).unwrap();
+        let window = Viewer::embed(parent, RECT { left: 0, top: 0, right: 300, bottom: 200 }, source, None).unwrap();
         (parent, window)
     }
 
@@ -2431,7 +2574,7 @@ mod tests {
     fn the_right_click_menu_lists_what_can_be_done() {
         let test = Test::open("still.glb");
         let items = test.right_click((50, 50), 0);
-        assert_eq!(labels(&items), ["Open...", "Previous model in folder", "Next model in folder", "Reload", "-", "Reset view", "-", "Floor shadow", "Wireframe", "Invert faces", "Materials", "FOV", "Light background", "Model details", "-", "Copy image", "Full screen", "Settings...", "Close"]);
+        assert_eq!(labels(&items), ["Open...", "Previous model in folder", "Next model in folder", "Reload", "-", "Reset view", "-", "Floor shadow", "Wireframe", "Invert faces", "Materials", "FOV", "Light background", "Details", "-", "Copy image", "Full screen", "Settings...", "Close"]);
         let dark = test.viewer().dark;
         for item in items.iter().filter(|item| !item.separator) {
             let entry = ENTRIES.iter().find(|entry| entry.label == label(item)).unwrap();
@@ -2466,7 +2609,7 @@ mod tests {
         let items = test.right_click((50, 50), 0);
         let wireframe = items.iter().find(|item| label(item) == "Wireframe").unwrap();
         assert_eq!(wireframe.sub.iter().map(|style| style.checked).collect::<Vec<_>>(), [false, true, false, false]);
-        assert!(items.iter().find(|item| label(item) == "Model details").unwrap().checked);
+        assert!(items.iter().find(|item| label(item) == "Details").unwrap().checked);
     }
 
     #[test]
@@ -2551,7 +2694,7 @@ mod tests {
         let test = Test::embedded(Source::Bytes(Arc::new(bytes("still.glb"))));
         test.assert_shown();
         let items = test.right_click((50, 50), 0);
-        assert_eq!(labels(&items), ["Reset view", "-", "Floor shadow", "Wireframe", "Invert faces", "Materials", "FOV", "Light background", "Model details", "-", "Copy image"]);
+        assert_eq!(labels(&items), ["Reset view", "-", "Floor shadow", "Wireframe", "Invert faces", "Materials", "FOV", "Light background", "Details", "-", "Copy image"]);
         let load = test.viewer().load;
         for key in [VK_ESCAPE, VK_F5, VK_F11, VK_LEFT, VK_RIGHT] {
             test.key(key);
@@ -2910,6 +3053,129 @@ mod tests {
         unsafe { SendMessageW(window, WM_PAINT, None, None) };
         test.loaded();
         assert_eq!(test.viewer().failure.as_ref(), Some(&failure));
+    }
+
+    fn texture(folder: &Folder, frames: u32) -> PathBuf {
+        let bgra: Vec<u8> = (0..frames).flat_map(|frame| [frame as u8 * 40, 90, 200, 255].repeat(4)).collect();
+        folder.write("lava.png", focusviewer::image::encode_png(&bgra, 2, frames * 2, false).unwrap())
+    }
+
+    #[test]
+    fn an_image_fills_the_preview_and_leaves_out_model_commands() {
+        let folder = Folder::new("window-image");
+        let test = Test::embedded(Source::File(texture(&folder, 2)));
+        {
+            let viewer = test.viewer();
+            let painted = viewer.painted.as_ref().expect("the image is not shown");
+            assert!(viewer.failure.is_none() && viewer.shown.is_none() && !painted.playing);
+        }
+        test.settle();
+        assert!(!test.paint());
+        let items = test.right_click((50, 50), 0);
+        assert_eq!(labels(&items), ["Light background", "Details", "-", "Copy image"]);
+        for key in [VK_W, VK_G, VK_F, VK_M, VK_R, VK_N, VK_SPACE] {
+            test.key(key);
+        }
+        test.settle();
+        assert!(test.viewer().painted.is_some());
+        test.key(VK_I);
+        assert!(test.notes().iter().any(|note| note.text == "2 x 4 pixels\nStill"));
+        test.ctrl_key(VK_C);
+        assert_eq!(COPIED.take(), [client_size(test.window)]);
+    }
+
+    #[test]
+    fn an_animated_image_plays_by_default_and_can_pause() {
+        let folder = Folder::new("window-animated");
+        let path = texture(&folder, 3);
+        folder.write("lava.png.mcmeta", r#"{ "animation": { "frametime": 4 } }"#);
+        let test = Test::embedded(Source::File(path));
+        assert!(test.viewer().offers(Command::Play) && test.viewer().checked(Command::Play));
+        let shot = |test: &Test| test.viewer().painted.as_ref().unwrap().picture.shot();
+        let mut seen = Vec::new();
+        let started = Instant::now();
+        while seen.len() < 3 {
+            assert!(started.elapsed() < Duration::from_secs(30), "only {seen:?} were shown");
+            assert!(test.paint(), "an animated image stopped drawing");
+            let row = shot(&test).from[1];
+            if !seen.contains(&row) {
+                seen.push(row);
+            }
+        }
+        seen.sort();
+        assert_eq!(seen, [0, 2, 4]);
+        test.key(VK_SPACE);
+        test.settle();
+        assert!(!test.viewer().checked(Command::Play));
+        let paused = shot(&test);
+        std::thread::sleep(Duration::from_millis(250));
+        test.paint();
+        assert_eq!(shot(&test), paused);
+        test.key(VK_SPACE);
+        assert!(test.paint() && test.viewer().checked(Command::Play));
+    }
+
+    #[test]
+    fn an_image_reloads_when_it_or_its_animation_changes() {
+        let folder = Folder::new("window-image-disk");
+        let path = texture(&folder, 2);
+        let test = Test::embedded(Source::File(path.clone()));
+        let size = |test: &Test| test.viewer().painted.as_ref().map(|painted| (painted.picture.width, painted.picture.height));
+        assert_eq!(size(&test), Some((2, 4)));
+        let load = test.viewer().load;
+        folder.write("lava.png.mcmeta", r#"{ "animation": {} }"#);
+        test.reloaded(load);
+        assert_eq!(size(&test), Some((2, 2)));
+        let load = test.viewer().load;
+        std::fs::write(&path, "broken for now").unwrap();
+        test.reloaded(load);
+        assert!(test.viewer().painted.is_none());
+        assert!(test.viewer().failure.as_ref().is_some_and(|failure| format!("{failure:?}").contains("This image could not be opened.")), "{:?}", test.viewer().failure);
+        let load = test.viewer().load;
+        texture(&folder, 3);
+        test.reloaded(load);
+        assert_eq!(size(&test), Some((2, 2)));
+        assert!(test.viewer().failure.is_none());
+    }
+
+    #[test]
+    fn images_sit_on_the_explorer_background() {
+        let folder = Folder::new("window-backdrop");
+        let test = Test::embedded(Source::File(texture(&folder, 2)));
+        let corner = |test: &Test| {
+            test.settle();
+            let viewer = test.viewer();
+            let pixels = viewer.screen.as_ref().unwrap().renderer.capture(Some(&viewer.background())).unwrap();
+            u32::from_le_bytes([pixels[2], pixels[1], pixels[0], 0])
+        };
+        test.cell().borrow_mut().dark = true;
+        assert_eq!(corner(&test), 0x191919);
+        Viewer::set_backdrop(test.window, COLORREF(0x2c2420)).unwrap();
+        test.pump();
+        assert_eq!(corner(&test), 0x2c2420);
+        test.key(VK_B);
+        assert_eq!(corner(&test), 0xffffff, "a dark Explorer colour is not a light background");
+        Viewer::set_backdrop(test.window, COLORREF(0xf3f0ee)).unwrap();
+        test.pump();
+        assert_eq!(corner(&test), 0xf3f0ee);
+    }
+
+    #[test]
+    fn models_keep_their_own_background() {
+        let test = Test::embedded(Source::Bytes(Arc::new(bytes("still.glb"))));
+        Viewer::set_backdrop(test.window, COLORREF(0x2c2420)).unwrap();
+        test.pump();
+        test.cell().borrow_mut().dark = true;
+        assert!(test.viewer().background() == DARK);
+    }
+
+    #[test]
+    fn images_are_framed_in_the_middle_as_large_as_they_fit() {
+        assert_eq!(framed((300, 200), (16, 16), 10.0), [60.0, 10.0, 180.0, 180.0]);
+        assert_eq!(framed((300, 200), (4000, 1000), 10.0), [10.0, 65.0, 280.0, 70.0]);
+        assert_eq!(framed((300, 200), (10, 1000), 10.0), [149.0, 10.0, 2.0, 180.0]);
+        let [_, _, width, height] = framed((8, 8), (100000, 1), 12.0);
+        assert_eq!((width, height), (1.0, 1.0));
     }
 
     #[test]

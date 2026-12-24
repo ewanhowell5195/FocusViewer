@@ -2,7 +2,8 @@ use crate::install::Choices;
 use crate::update::{self, Release};
 use anyhow::Result;
 use focusviewer::formats::FORMATS;
-use ui::setup::{Answer, Done, Form, NewMenu, Picked, Row, Updates};
+use focusviewer::image::IMAGES;
+use ui::setup::{Answer, Done, Form, NewMenu, Picked, Row, Tab, Updates};
 
 pub struct Offer {
     pub installed: bool,
@@ -16,6 +17,7 @@ pub enum Outcome {
 }
 
 pub const SETUP: &str = "--setup";
+const MINECRAFT: [&str; 4] = ["bbmodel", "json", "jem", "jpm"];
 
 fn describe(extension: &str) -> Option<&'static str> {
     Some(match extension {
@@ -39,13 +41,21 @@ fn describe(extension: &str) -> Option<&'static str> {
         "json" => "Minecraft Java model, blockstate or item definition, or Bedrock geometry",
         "jem" => "OptiFine entity model",
         "jpm" => "OptiFine entity part",
+        "png" => "PNG image",
+        "gif" => "GIF image",
+        "bmp" => "Bitmap image",
+        "webp" => "WebP image",
+        "tga" => "Targa image",
         _ => return None,
     })
 }
 
 fn form(choices: &Choices, offer: &Offer) -> Form {
+    let row = |tab, extension, opening| Row { tab, extension, description: describe(extension).unwrap_or_default(), thumbnails: choices.thumbnails.contains(&extension), opening };
+    let models = FORMATS.iter().map(|format| row(if MINECRAFT.contains(&format.extension) { Tab::Minecraft } else { Tab::Models }, format.extension, Some(choices.opening.contains(&format.extension))));
     Form {
-        rows: FORMATS.iter().map(|format| Row { extension: format.extension, description: describe(format.extension).unwrap_or_default(), thumbnails: choices.thumbnails.contains(&format.extension), opening: choices.opening.contains(&format.extension) }).collect(),
+        rows: models.chain(IMAGES.map(|extension| row(Tab::Images, extension, None))).collect(),
+        first_frames: choices.first_frames,
         classic_menu: choices.classic_menu,
         new_menu: offer.new_menu.map(|needs_admin| NewMenu { on: choices.new_menu, needs_admin }),
         updates: choices.updates,
@@ -58,7 +68,7 @@ fn form(choices: &Choices, offer: &Offer) -> Form {
 
 fn outcome(answer: Answer) -> Outcome {
     match answer {
-        Answer::Apply(Picked { thumbnails, opening, classic_menu, new_menu, updates }) => Outcome::Apply(Choices { thumbnails, opening, classic_menu, new_menu, updates }),
+        Answer::Apply(Picked { thumbnails, first_frames, opening, classic_menu, new_menu, updates }) => Outcome::Apply(Choices { thumbnails, first_frames, opening, classic_menu, new_menu, updates }),
         Answer::Uninstall => Outcome::Uninstall,
     }
 }
@@ -87,27 +97,29 @@ mod tests {
     use super::*;
 
     fn some() -> Choices {
-        Choices { thumbnails: vec!["glb", "obj", "stl", "jpm"], opening: vec!["gltf", "fbx"], classic_menu: false, new_menu: true, updates: true }
+        Choices { thumbnails: vec!["glb", "obj", "stl", "jpm", "png"], first_frames: true, opening: vec!["gltf", "fbx"], classic_menu: false, new_menu: true, updates: true }
     }
 
     #[test]
     fn every_format_has_a_description() {
-        for format in &FORMATS {
-            assert!(describe(format.extension).is_some(), "{}", format.extension);
+        for extension in FORMATS.iter().map(|format| format.extension).chain(IMAGES) {
+            assert!(describe(extension).is_some(), "{extension}");
         }
     }
 
     #[test]
     fn the_form_shows_every_format_with_its_choices() {
         let form = form(&some(), &Offer { installed: true, update: false, new_menu: Some(true) });
-        assert_eq!(form.rows.len(), FORMATS.len());
-        for (row, format) in form.rows.iter().zip(&FORMATS) {
-            assert_eq!(row.extension, format.extension);
-            assert_eq!(row.description, describe(format.extension).unwrap());
-            assert_eq!(row.thumbnails, some().thumbnails.contains(&format.extension), "{}", format.extension);
-            assert_eq!(row.opening, some().opening.contains(&format.extension), "{}", format.extension);
+        let models = FORMATS.iter().map(|format| (format.extension, Some(some().opening.contains(&format.extension))));
+        let expected: Vec<(&str, Option<bool>)> = models.chain(IMAGES.map(|extension| (extension, None))).collect();
+        assert_eq!(form.rows.iter().map(|row| (row.extension, row.opening)).collect::<Vec<_>>(), expected);
+        for row in &form.rows {
+            assert_eq!(row.description, describe(row.extension).unwrap());
+            let tab = if IMAGES.contains(&row.extension) { Tab::Images } else if ["bbmodel", "json", "jem", "jpm"].contains(&row.extension) { Tab::Minecraft } else { Tab::Models };
+            assert_eq!(row.tab, tab, "{}", row.extension);
+            assert_eq!(row.thumbnails, some().thumbnails.contains(&row.extension), "{}", row.extension);
         }
-        assert!(!form.classic_menu);
+        assert!(form.first_frames && !form.classic_menu);
         assert!(form.updates);
         assert!(form.installed && !form.update);
         assert!(form.new_menu.is_some_and(|menu| menu.on && menu.needs_admin));
@@ -123,9 +135,9 @@ mod tests {
 
     #[test]
     fn picked_boxes_become_the_choices() {
-        let picked = Picked { thumbnails: vec!["fbx"], opening: vec!["obj", "json"], classic_menu: true, new_menu: false, updates: false };
+        let picked = Picked { thumbnails: vec!["fbx"], first_frames: true, opening: vec!["obj", "json"], classic_menu: true, new_menu: false, updates: false };
         let Outcome::Apply(choices) = outcome(Answer::Apply(picked)) else { panic!("expected Apply") };
-        assert_eq!(choices, Choices { thumbnails: vec!["fbx"], opening: vec!["obj", "json"], classic_menu: true, new_menu: false, updates: false });
+        assert_eq!(choices, Choices { thumbnails: vec!["fbx"], first_frames: true, opening: vec!["obj", "json"], classic_menu: true, new_menu: false, updates: false });
         assert!(matches!(outcome(Answer::Uninstall), Outcome::Uninstall));
     }
 }

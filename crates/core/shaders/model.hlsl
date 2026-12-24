@@ -86,6 +86,13 @@ cbuffer Ground : register(b5) {
   float groundSpread;
 };
 
+cbuffer Painting : register(b6) {
+  float4 paintingPlace;
+  uint4 paintingFrom;
+  uint4 paintingTo;
+  float paintingBlend;
+};
+
 Texture2D baseMap : register(t0);
 Texture2D surfaceMap : register(t1);
 Texture2D normalMap : register(t2);
@@ -527,6 +534,27 @@ float4 vs_screen(uint id : SV_VertexID) : SV_Position {
 
 float4 ps_copy(float4 at : SV_Position) : SV_Target {
   return image.Load(int3(at.xy, 0));
+}
+
+float4 paintingTexel(int2 at) {
+  float4 color = image.Load(int3(at + paintingFrom.xy, 0));
+  if (paintingBlend > 0) color = lerp(color, image.Load(int3(at + paintingTo.xy, 0)), paintingBlend);
+  return float4(toLinear(color.rgb) * color.a, color.a);
+}
+
+float4 ps_picture(float4 at : SV_Position) : SV_Target {
+  float2 scale = paintingFrom.zw / paintingPlace.zw;
+  float2 low = clamp((at.xy - 0.5 - paintingPlace.xy) * scale, 0, paintingFrom.zw);
+  float2 high = clamp((at.xy + 0.5 - paintingPlace.xy) * scale, 0, paintingFrom.zw);
+  int2 first = int2(floor(low)), last = int2(ceil(high));
+  float4 sum = 0;
+  [loop] for (int y = first.y; y < last.y; y++) {
+    [loop] for (int x = first.x; x < last.x; x++) {
+      float2 share = min(high, float2(x + 1, y + 1)) - max(low, float2(x, y));
+      sum += paintingTexel(int2(x, y)) * share.x * share.y;
+    }
+  }
+  return sum / (scale.x * scale.y);
 }
 
 float3 encode(float3 color) {

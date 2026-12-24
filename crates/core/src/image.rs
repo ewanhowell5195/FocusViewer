@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use glam::{Vec3, Vec4};
 use std::io::Cursor;
 use std::path::PathBuf;
 
 pub const MAX_SIZE: u32 = 16384;
+pub const IMAGES: [&str; 5] = ["png", "gif", "bmp", "webp", "tga"];
 
 pub enum Source {
     Bytes(Vec<u8>),
@@ -25,7 +27,14 @@ pub struct Pixels {
     pub rgba: Vec<u8>,
 }
 
-fn expand(channels: usize, data: &[u8]) -> Vec<u8> {
+impl Pixels {
+    pub fn crop(&self, [left, top, width, height]: [u32; 4]) -> Self {
+        let rows = self.rgba.chunks_exact(self.width as usize * 4).skip(top as usize).take(height as usize);
+        Self { width, height, rgba: rows.flat_map(|row| &row[left as usize * 4..(left + width) as usize * 4]).copied().collect() }
+    }
+}
+
+pub(crate) fn expand(channels: usize, data: &[u8]) -> Vec<u8> {
     match channels {
         1 => data.iter().flat_map(|v| [*v, *v, *v, 255]).collect(),
         2 => data.as_chunks::<2>().0.iter().flat_map(|[v, a]| [*v, *v, *v, *a]).collect(),
@@ -34,20 +43,25 @@ fn expand(channels: usize, data: &[u8]) -> Vec<u8> {
     }
 }
 
-fn check(width: u32, height: u32) -> Result<()> {
+pub(crate) fn check(width: u32, height: u32) -> Result<()> {
     ensure!(width > 0 && height > 0 && width <= MAX_SIZE && height <= MAX_SIZE, "a texture is {width} x {height}, which is too large");
     Ok(())
 }
 
-fn png(data: &[u8]) -> Result<Pixels> {
-    let mut decoder = png::Decoder::new(Cursor::new(data));
+pub(crate) fn png_reader<R: std::io::BufRead + std::io::Seek>(source: R) -> Result<png::Reader<R>> {
+    let mut decoder = png::Decoder::new(source);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
     decoder.ignore_checksums(true);
-    let mut reader = decoder.read_info()?;
+    let reader = decoder.read_info()?;
+    check(reader.info().width, reader.info().height)?;
+    Ok(reader)
+}
+
+fn png(data: &[u8]) -> Result<Pixels> {
+    let mut reader = png_reader(Cursor::new(data))?;
     let (width, height) = (reader.info().width, reader.info().height);
-    check(width, height)?;
     let mut data = vec![0; reader.output_buffer_size().context("the image is too large")?];
     let frame = reader.next_frame(&mut data)?;
     data.truncate(frame.buffer_size());
@@ -292,6 +306,41 @@ pub fn decode(data: &[u8]) -> Result<Pixels> {
     };
     ensure!(pixels.rgba.len() == pixels.width as usize * pixels.height as usize * 4, "the image data is the wrong size");
     Ok(pixels)
+}
+
+fn shares(from: u32, to: u32) -> Vec<(usize, Vec<f32>)> {
+    let (from, to) = (from as u64, to as u64);
+    (0..to)
+        .map(|at| {
+            let (start, end) = (at * from, (at + 1) * from);
+            let (first, last) = (start / to, end.div_ceil(to));
+            let weights = (first..last).map(|index| (end.min((index + 1) * to) - start.max(index * to)) as f32 / from as f32).collect();
+            (first as usize, weights)
+        })
+        .collect()
+}
+
+pub fn fit(source: &Pixels, size: u32) -> Pixels {
+    let long = source.width.max(source.height) as u64;
+    let [width, height] = [source.width, source.height].map(|side| ((side as u64 * size as u64 + long / 2) / long).max(1) as u32);
+    let (across, down) = (shares(source.width, width), shares(source.height, height));
+    let mut rows: Vec<Vec4> = Vec::with_capacity(width as usize * source.height as usize);
+    for row in source.rgba.chunks_exact(source.width as usize * 4) {
+        let row = row.as_chunks::<4>().0;
+        rows.extend(across.iter().map(|(first, weights)| {
+            let share = |([x, y, z, alpha], weight): (&[u8; 4], &f32)| (Vec3::new(*x as f32, *y as f32, *z as f32) * *alpha as f32).extend(*alpha as f32) * *weight;
+            row[*first..].iter().zip(weights).map(share).sum::<Vec4>()
+        }));
+    }
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for (first, weights) in &down {
+        for x in 0..width as usize {
+            let sum: Vec4 = weights.iter().enumerate().map(|(index, weight)| rows[(first + index) * width as usize + x] * *weight).sum();
+            let color = if sum.w > 0.0 { sum.truncate() / sum.w } else { Vec3::ZERO };
+            rgba.extend(color.extend(sum.w).to_array().map(|value| value.round() as u8));
+        }
+    }
+    Pixels { width, height, rgba }
 }
 
 pub fn encode_png(bgra: &[u8], width: u32, height: u32, straighten: bool) -> Result<Vec<u8>> {

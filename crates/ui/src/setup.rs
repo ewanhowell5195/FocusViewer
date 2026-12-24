@@ -19,7 +19,11 @@ unsafe trait IWindowNative: IUnknown {
 pub const TITLE: &str = "FocusViewer Setup";
 pub const THUMBNAILS_HEADER: &str = "Thumbnails";
 pub const OPENING_HEADER: &str = "Opening";
-pub const FOOTNOTE: &str = "Thumbnails covers the preview pane too. Opening makes FocusViewer the app that opens the file.";
+pub const MODELS_NOTE: &str = "Thumbnails covers the preview pane too.\nOpening makes FocusViewer the app that opens the file.";
+pub const IMAGES_NOTE: &str = "Thumbnails covers the preview pane too, where animated images play.\nSmall images are scaled up to fill the space.";
+pub const FIRST_FRAMES_TEXT: &str = "Only show the first frame in thumbnails";
+pub const FIRST_FRAMES_NOTE: &str = "Applies to .png textures with a .png.mcmeta animation file.\nNeeds Thumbnails ticked for .png in the Images tab.";
+pub const TURN_ON_PNG_TEXT: &str = "Turn on .png in the Images tab";
 pub const CLASSIC_TEXT: &str = "Preview with FocusViewer in the classic menu";
 pub const NEW_MENU_TEXT: &str = "Preview with FocusViewer in the Windows 11 menu";
 pub const NEW_MENU_ADMIN_TEXT: &str = "Preview with FocusViewer in the Windows 11 menu (asks for admin approval)";
@@ -33,8 +37,8 @@ pub const UPDATE_FAILED: &str = "Update failed";
 pub const FAILED: &str = "Setup failed";
 pub const UPDATED: &str = "FocusViewer is updated";
 
-pub const ALL_THUMBNAILS: &str = "all-thumbnails";
-pub const ALL_OPENING: &str = "all-opening";
+pub const FIRST_FRAMES: &str = "first-frames";
+pub const TURN_ON_PNG: &str = "turn-on-png";
 pub const CLASSIC: &str = "classic-menu";
 pub const NEW_MENU: &str = "new-menu";
 pub const UPDATES: &str = "updates";
@@ -42,6 +46,24 @@ pub const APPLY: &str = "apply";
 pub const CANCEL: &str = "cancel";
 pub const UNINSTALL: &str = "uninstall";
 pub const CHECK_UPDATES: &str = "check-updates";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tab {
+    Models,
+    Minecraft,
+    Images,
+    General,
+}
+
+pub const TABS: [Tab; 4] = [Tab::Models, Tab::Minecraft, Tab::Images, Tab::General];
+
+pub fn all_thumbnails_id(tab: Tab) -> String {
+    format!("all-thumbnails-{tab:?}")
+}
+
+pub fn all_opening_id(tab: Tab) -> String {
+    format!("all-opening-{tab:?}")
+}
 
 pub fn available_title(version: &str) -> String {
     format!("FocusViewer {version} is available")
@@ -68,10 +90,11 @@ pub fn opening_id(extension: &str) -> String {
 }
 
 pub struct Row {
+    pub tab: Tab,
     pub extension: &'static str,
     pub description: &'static str,
     pub thumbnails: bool,
-    pub opening: bool,
+    pub opening: Option<bool>,
 }
 
 pub struct NewMenu {
@@ -81,6 +104,7 @@ pub struct NewMenu {
 
 pub struct Form {
     pub rows: Vec<Row>,
+    pub first_frames: bool,
     pub classic_menu: bool,
     pub new_menu: Option<NewMenu>,
     pub updates: bool,
@@ -98,6 +122,7 @@ pub trait Updates: Send {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picked {
     pub thumbnails: Vec<&'static str>,
+    pub first_frames: bool,
     pub opening: Vec<&'static str>,
     pub classic_menu: bool,
     pub new_menu: bool,
@@ -132,19 +157,22 @@ struct Request {
 type Reply = Box<dyn FnOnce() -> Result<()> + Send>;
 
 struct Column {
+    opening: bool,
     header: CheckBox,
-    boxes: Vec<CheckBox>,
+    boxes: Vec<(&'static str, CheckBox)>,
 }
 
 struct Ui {
     window: Window,
     root: Grid,
-    body: StackPanel,
+    selector: SelectorBar,
+    pages: Grid,
+    bodies: Vec<StackPanel>,
     footer: Border,
     scroll: ScrollViewer,
-    extensions: Vec<&'static str>,
-    thumbnails: Column,
-    opening: Column,
+    columns: Vec<Column>,
+    first_frames: CheckBox,
+    turn_on_png: HyperlinkButton,
     classic: CheckBox,
     new_menu: Option<CheckBox>,
     updates: CheckBox,
@@ -326,44 +354,75 @@ fn section(body: &StackPanel, title: &str) -> Result<()> {
     add(body, &heading)
 }
 
-fn clicked(check: &CheckBox, action: fn() -> Result<()>) -> Result<()> {
-    check.cast::<ButtonBase>()?.Click(move |_, _| fail_on_error(action()))?.into_token();
+fn note(body: &StackPanel, text: &str, above: f64) -> Result<()> {
+    let note = label(text, Some("CaptionTextBlockStyle"))?;
+    note.SetForeground(&resource::<Brush>("TextFillColorSecondaryBrush")?)?;
+    element(&note)?.SetMargin(edges(0.0, above, 0.0, 0.0))?;
+    add(body, &note)
+}
+
+fn clicked(control: &impl Interface, action: impl Fn() -> Result<()> + Send + Sync + 'static) -> Result<()> {
+    control.cast::<ButtonBase>()?.Click(move |_, _| fail_on_error(action()))?.into_token();
     Ok(())
 }
 
-fn table(form: &Form) -> Result<(Grid, Column, Column)> {
+fn heading(id: &str, text: &str) -> Result<CheckBox> {
+    check_box(id, Some(&label(text, Some("BodyStrongTextBlockStyle"))?), false)
+}
+
+fn table(body: &StackPanel, form: &Form, tab: Tab) -> Result<Vec<Column>> {
+    let listed: Vec<&Row> = form.rows.iter().filter(|row| row.tab == tab).collect();
+    let mut columns = vec![Column { opening: false, header: heading(&all_thumbnails_id(tab), THUMBNAILS_HEADER)?, boxes: Vec::new() }];
+    if listed.iter().any(|row| row.opening.is_some()) {
+        columns.push(Column { opening: true, header: heading(&all_opening_id(tab), OPENING_HEADER)?, boxes: Vec::new() });
+    }
+    let width = columns.len() + 2;
     let grid = Grid::new()?;
     grid.SetColumnSpacing(24.0)?;
-    columns(&grid, 4, None)?;
-    rows(&grid, form.rows.len() + 2, None)?;
+    self::columns(&grid, width, Some(1))?;
+    rows(&grid, listed.len() + 2, None)?;
     place(&grid, &label("Extension", Some("BodyStrongTextBlockStyle"))?, 0, 0)?;
     place(&grid, &label("Description", Some("BodyStrongTextBlockStyle"))?, 0, 1)?;
-    let thumbnails_header = check_box(ALL_THUMBNAILS, Some(&label(THUMBNAILS_HEADER, Some("BodyStrongTextBlockStyle"))?), false)?;
-    let opening_header = check_box(ALL_OPENING, Some(&label(OPENING_HEADER, Some("BodyStrongTextBlockStyle"))?), false)?;
-    place(&grid, &thumbnails_header, 0, 2)?;
-    place(&grid, &opening_header, 0, 3)?;
+    for (index, column) in columns.iter().enumerate() {
+        place(&grid, &column.header, 0, index as i32 + 2)?;
+    }
     let divider = Border::new()?;
     divider.SetBackground(&resource::<Brush>("DividerStrokeColorDefaultBrush")?)?;
     let frame = element(&divider)?;
     frame.SetHeight(1.0)?;
     frame.SetMargin(edges(0.0, 2.0, 0.0, 4.0))?;
-    Grid::SetColumnSpan(&frame, 4)?;
+    Grid::SetColumnSpan(&frame, width as i32)?;
     place(&grid, &divider, 1, 0)?;
-    let (mut thumbnails, mut opening) = (Vec::new(), Vec::new());
-    for (index, row) in form.rows.iter().enumerate() {
+    for (index, row) in listed.into_iter().enumerate() {
         let at = index as i32 + 2;
         place(&grid, &label(&format!(".{}", row.extension), None)?, at, 0)?;
         let description = label(row.description, None)?;
         description.SetForeground(&resource::<Brush>("TextFillColorSecondaryBrush")?)?;
         place(&grid, &description, at, 1)?;
-        for (boxes, id, on, column, header) in [(&mut thumbnails, thumbnails_id(row.extension), row.thumbnails, 2, THUMBNAILS_HEADER), (&mut opening, opening_id(row.extension), row.opening, 3, OPENING_HEADER)] {
+        for (index, column) in columns.iter_mut().enumerate() {
+            let (id, on, header) = if column.opening { (opening_id(row.extension), row.opening, OPENING_HEADER) } else { (thumbnails_id(row.extension), Some(row.thumbnails), THUMBNAILS_HEADER) };
+            let Some(on) = on else { continue };
             let check = check_box(&id, None, on)?;
             AutomationProperties::SetName(&check.cast::<DependencyObject>()?, &format!("{header} for .{}", row.extension))?;
-            place(&grid, &check, at, column)?;
-            boxes.push(check);
+            place(&grid, &check, at, index as i32 + 2)?;
+            column.boxes.push((row.extension, check));
         }
     }
-    Ok((grid, Column { header: thumbnails_header, boxes: thumbnails }, Column { header: opening_header, boxes: opening }))
+    add(body, &grid)?;
+    note(body, if tab == Tab::Images { IMAGES_NOTE } else { MODELS_NOTE }, 8.0)?;
+    Ok(columns)
+}
+
+fn selector() -> Result<SelectorBar> {
+    let bar = SelectorBar::new()?;
+    element(&bar)?.SetMargin(edges(12.0, 4.0, 12.0, 0.0))?;
+    let items: IVector<SelectorBarItem> = bar.Items()?.cast()?;
+    for tab in TABS {
+        let item = SelectorBarItem::new()?;
+        item.SetText(&format!("{tab:?}"))?;
+        items.Append(&item)?;
+    }
+    Ok(bar)
 }
 
 pub(crate) fn dress(window: &Window, title: &str, icon: Option<u16>) -> Result<AppWindow> {
@@ -398,43 +457,58 @@ fn launch() -> Result<()> {
     let window = Window::new()?;
     let app_window = dress(&window, TITLE, form.icon)?;
 
-    let body = StackPanel::new()?;
-    body.SetPadding(edges(24.0, 16.0, 24.0, 24.0))?;
-    let (grid, thumbnails, opening) = table(&form)?;
-    add(&body, &grid)?;
-    let footnote = label(FOOTNOTE, Some("CaptionTextBlockStyle"))?;
-    footnote.SetForeground(&resource::<Brush>("TextFillColorSecondaryBrush")?)?;
-    element(&footnote)?.SetMargin(edges(0.0, 8.0, 0.0, 0.0))?;
-    add(&body, &footnote)?;
-    section(&body, "Context menu")?;
+    let selector = selector()?;
+    let pages = Grid::new()?;
+    let mut bodies = Vec::new();
+    for _ in TABS {
+        let body = StackPanel::new()?;
+        body.SetPadding(edges(24.0, 12.0, 24.0, 24.0))?;
+        add(&pages, &body)?;
+        bodies.push(body);
+    }
+    let [models, minecraft, images, general] = &bodies[..] else { unreachable!("every tab has a page") };
+    let mut columns = table(models, &form, Tab::Models)?;
+    columns.extend(table(minecraft, &form, Tab::Minecraft)?);
+    columns.extend(table(images, &form, Tab::Images)?);
+    section(minecraft, "Animated textures")?;
+    let first_frames = check_box(FIRST_FRAMES, Some(&label(FIRST_FRAMES_TEXT, None)?), form.first_frames)?;
+    add(minecraft, &first_frames)?;
+    note(minecraft, FIRST_FRAMES_NOTE, 0.0)?;
+    let turn_on_png = HyperlinkButton::new()?;
+    turn_on_png.cast::<ContentControl>()?.SetContent(&label(TURN_ON_PNG_TEXT, None)?)?;
+    let link = element(&turn_on_png)?;
+    link.SetName(TURN_ON_PNG)?;
+    link.SetMargin(edges(-12.0, 4.0, 0.0, 0.0))?;
+    add(minecraft, &turn_on_png)?;
+    section(general, "Context menu")?;
     let classic = check_box(CLASSIC, Some(&label(CLASSIC_TEXT, None)?), form.classic_menu)?;
-    add(&body, &classic)?;
+    add(general, &classic)?;
     let new_menu = match &form.new_menu {
         Some(offer) => {
             let check = check_box(NEW_MENU, Some(&label(if offer.needs_admin { NEW_MENU_ADMIN_TEXT } else { NEW_MENU_TEXT }, None)?), offer.on)?;
-            add(&body, &check)?;
+            add(general, &check)?;
             Some(check)
         }
         None => None,
     };
-    section(&body, "Updates")?;
+    section(general, "Updates")?;
     let updates = check_box(UPDATES, Some(&label(UPDATES_TEXT, None)?), form.updates)?;
-    add(&body, &updates)?;
+    add(general, &updates)?;
     let check_updates = if form.installed {
         let check = button(CHECK_UPDATES, CHECK_UPDATES_TEXT, None)?;
         element(&check)?.SetMargin(edges(0.0, 8.0, 0.0, 0.0))?;
-        add(&body, &check)?;
+        add(general, &check)?;
         Some(check)
     } else {
         None
     };
 
     let scroll = ScrollViewer::new()?;
-    scroll.cast::<ContentControl>()?.SetContent(&body)?;
+    scroll.cast::<ContentControl>()?.SetContent(&pages)?;
 
     let bar = Grid::new()?;
     bar.SetColumnSpacing(8.0)?;
-    columns(&bar, 5, Some(1))?;
+    self::columns(&bar, 5, Some(1))?;
     let uninstall = if form.installed {
         let uninstall = button(UNINSTALL, "Uninstall", None)?;
         place(&bar, &uninstall, 0, 0)?;
@@ -461,18 +535,22 @@ fn launch() -> Result<()> {
     let footer = footer(&bar)?;
 
     let root = Grid::new()?;
-    rows(&root, 2, Some(0))?;
-    place(&root, &scroll, 0, 0)?;
-    place(&root, &footer, 1, 0)?;
+    rows(&root, 3, Some(1))?;
+    place(&root, &selector, 0, 0)?;
+    place(&root, &scroll, 1, 0)?;
+    place(&root, &footer, 2, 0)?;
     window.SetContent(&root)?;
     let area = DisplayArea::GetFromWindowId(app_window.Id()?, DisplayAreaFallback::Nearest)?.WorkArea()?;
     hide(&window, true)?;
 
-    for check in thumbnails.boxes.iter().chain(&opening.boxes) {
-        clicked(check, refresh_headers)?;
+    for (index, column) in columns.iter().enumerate() {
+        for (_, check) in &column.boxes {
+            clicked(check, refresh)?;
+        }
+        clicked(&column.header, move || toggle_column(index))?;
     }
-    clicked(&thumbnails.header, || toggle_column(|ui| &ui.thumbnails))?;
-    clicked(&opening.header, || toggle_column(|ui| &ui.opening))?;
+    clicked(&turn_on_png, ask_for_png)?;
+    selector.SelectionChanged(|_, _| fail_on_error(show_page()))?.into_token();
     apply.cast::<ButtonBase>()?.Click(|_, _| fail_on_error(apply_choices()))?.into_token();
     cancel.cast::<ButtonBase>()?.Click(|_, _| fail_on_error(close()))?.into_token();
     if let Some(uninstall) = &uninstall {
@@ -491,9 +569,8 @@ fn launch() -> Result<()> {
     })?
     .into_token();
 
-    let extensions = form.rows.iter().map(|row| row.extension).collect();
-    UI.set(Some(Ui { window: window.clone(), root, body, footer, scroll, extensions, thumbnails, opening, classic, new_menu, updates, apply, cancel, uninstall, busy, requests, working: false, area, version: form.version, offered: None }));
-    refresh_headers()?;
+    UI.set(Some(Ui { window: window.clone(), root, selector, pages, bodies, footer, scroll, columns, first_frames, turn_on_png, classic, new_menu, updates, apply, cancel, uninstall, busy, requests, working: false, area, version: form.version, offered: None }));
+    refresh()?;
     window.Activate()
 }
 
@@ -505,33 +582,68 @@ fn ticked(check: &CheckBox) -> Result<bool> {
     check.cast::<ToggleButton>()?.IsChecked()
 }
 
-fn refresh_headers() -> Result<()> {
+fn refresh() -> Result<()> {
     with_ui(|ui| {
-        for column in [&ui.thumbnails, &ui.opening] {
-            let on = column.boxes.iter().map(ticked).collect::<Result<Vec<_>>>()?.into_iter().filter(|on| *on).count();
+        for column in &ui.columns {
+            let on = column.boxes.iter().map(|(_, check)| ticked(check)).collect::<Result<Vec<_>>>()?.into_iter().filter(|on| *on).count();
             let state = if on == column.boxes.len() { Some(true) } else if on == 0 { Some(false) } else { None };
             column.header.cast::<ToggleButton>()?.SetIsChecked(state)?;
         }
-        Ok(())
+        let link = if ticked(png(ui))? { Visibility::Collapsed } else { Visibility::Visible };
+        ui.turn_on_png.cast::<UIElement>()?.SetVisibility(link)
     })
 }
 
-fn toggle_column(pick: fn(&Ui) -> &Column) -> Result<()> {
+fn png(ui: &Ui) -> &CheckBox {
+    let mut boxes = ui.columns.iter().filter(|column| !column.opening).flat_map(|column| &column.boxes);
+    &boxes.find(|(extension, _)| *extension == "png").expect("the form lists .png").1
+}
+
+fn open_tab(tab: Tab) -> Result<()> {
+    let selector = with_ui(|ui| Ok(ui.selector.clone()))?;
+    let items: IVector<SelectorBarItem> = selector.Items()?.cast()?;
+    let at = TABS.iter().position(|other| *other == tab).expect("every tab is listed");
+    selector.SetSelectedItem(&items.GetAt(at as u32)?)
+}
+
+fn show_page() -> Result<()> {
+    let (selector, bodies) = with_ui(|ui| Ok((ui.selector.clone(), ui.bodies.clone())))?;
+    let items: IVector<SelectorBarItem> = selector.Items()?.cast()?;
+    let mut at = 0;
+    if !items.IndexOf(&selector.SelectedItem()?, &mut at)? {
+        return Ok(());
+    }
+    for (index, body) in bodies.iter().enumerate() {
+        body.cast::<UIElement>()?.SetVisibility(if index == at as usize { Visibility::Visible } else { Visibility::Collapsed })?;
+    }
+    Ok(())
+}
+
+fn ask_for_png() -> Result<()> {
+    let check = with_ui(|ui| Ok(png(ui).clone()))?;
+    check.cast::<ToggleButton>()?.SetIsChecked(Some(true))?;
+    refresh()?;
+    open_tab(Tab::Images)?;
+    check.cast::<UIElement>()?.Focus(FocusState::Programmatic)?;
+    Ok(())
+}
+
+fn toggle_column(index: usize) -> Result<()> {
     with_ui(|ui| {
-        let column = pick(ui);
-        let all = column.boxes.iter().map(ticked).collect::<Result<Vec<_>>>()?.into_iter().all(|on| on);
-        for check in &column.boxes {
+        let column = &ui.columns[index];
+        let all = column.boxes.iter().map(|(_, check)| ticked(check)).collect::<Result<Vec<_>>>()?.into_iter().all(|on| on);
+        for (_, check) in &column.boxes {
             check.cast::<ToggleButton>()?.SetIsChecked(Some(!all))?;
         }
         Ok(())
     })?;
-    refresh_headers()
+    refresh()
 }
 
 fn picked(ui: &Ui) -> Result<Picked> {
-    let pick = |column: &Column| -> Result<Vec<&'static str>> {
+    let pick = |opening: bool| -> Result<Vec<&'static str>> {
         let mut chosen = Vec::new();
-        for (check, extension) in column.boxes.iter().zip(&ui.extensions) {
+        for (extension, check) in ui.columns.iter().filter(|column| column.opening == opening).flat_map(|column| &column.boxes) {
             if ticked(check)? {
                 chosen.push(*extension);
             }
@@ -539,8 +651,9 @@ fn picked(ui: &Ui) -> Result<Picked> {
         Ok(chosen)
     };
     Ok(Picked {
-        thumbnails: pick(&ui.thumbnails)?,
-        opening: pick(&ui.opening)?,
+        thumbnails: pick(false)?,
+        first_frames: ticked(&ui.first_frames)?,
+        opening: pick(true)?,
         classic_menu: ticked(&ui.classic)?,
         new_menu: ui.new_menu.as_ref().map(ticked).transpose()?.unwrap_or(false),
         updates: ticked(&ui.updates)?,
@@ -664,16 +777,17 @@ fn report(outcome: Outcome) -> Result<()> {
 }
 
 fn fit() -> Result<()> {
-    let (window, root, body, footer) = with_ui(|ui| Ok((ui.window.clone(), ui.root.clone(), ui.body.clone(), ui.footer.clone())))?;
+    let (window, root, selector, pages, footer) = with_ui(|ui| Ok((ui.window.clone(), ui.root.clone(), ui.selector.clone(), ui.pages.clone(), ui.footer.clone())))?;
     let scale = root.cast::<UIElement>()?.XamlRoot()?.RasterizationScale()?;
     let unlimited = Size { width: f32::INFINITY, height: f32::INFINITY };
     let mut wanted = Size { width: 0.0, height: 0.0 };
-    for part in [body.cast::<UIElement>()?, footer.cast::<UIElement>()?] {
+    for part in [selector.cast::<UIElement>()?, pages.cast::<UIElement>()?, footer.cast::<UIElement>()?] {
         part.Measure(unlimited)?;
         let size = part.DesiredSize()?;
         wanted.width = wanted.width.max(size.width);
         wanted.height += size.height;
     }
+    open_tab(Tab::Models)?;
     let app_window = window.cast::<IWindow2>()?.AppWindow()?;
     let (area, apply) = with_ui(|ui| Ok((ui.area, ui.apply.clone())))?;
     let frame = resize(&app_window, wanted, scale, area)?;
@@ -698,7 +812,7 @@ pub(crate) fn reveal(window: &Window, focus: &Button) -> Result<()> {
     let revoker = CompositionTarget::Rendering(move |_, _| {
         if frames.fetch_add(1, Ordering::Relaxed) == 1 {
             RENDERING.take();
-            fail_on_error(hide(&window, false).and_then(|()| focus.cast::<UIElement>()?.Focus(FocusState::Programmatic).map(|_| ())));
+            fail_on_error(hide(&window, false).and_then(|()| focus.cast::<UIElement>()?.Focus(FocusState::Programmatic)).map(|_| ()));
         }
     })?;
     RENDERING.set(Some(revoker));

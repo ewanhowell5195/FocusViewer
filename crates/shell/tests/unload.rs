@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use std::ffi::c_void;
 use std::time::Duration;
-use viewer::handlers::{FILE_PREVIEW, FILE_THUMBNAIL, LIBRARY, STREAM_PREVIEW, STREAM_THUMBNAIL, class_id};
+use viewer::handlers::{FILE_PREVIEW, FILE_THUMBNAIL, IMAGE_THUMBNAIL, LIBRARY, STREAM_PREVIEW, STREAM_THUMBNAIL, TEXTURE_THUMBNAIL, class_id};
 use viewer::system::wide;
 use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, FreeLibrary, RECT, S_FALSE, S_OK};
 use windows::Win32::System::Com::IClassFactory;
@@ -46,7 +46,7 @@ fn unloading_follows_every_reference() {
         drop(factory);
         assert_eq!(state(), S_OK, "every lock released");
 
-        for handler in [STREAM_THUMBNAIL, FILE_THUMBNAIL, STREAM_PREVIEW, FILE_PREVIEW] {
+        for handler in [STREAM_THUMBNAIL, FILE_THUMBNAIL, STREAM_PREVIEW, FILE_PREVIEW, IMAGE_THUMBNAIL, TEXTURE_THUMBNAIL] {
             let object = create(handler).unwrap();
             assert_eq!(state(), S_FALSE, "handler {handler:x} object alive");
             let other: IUnknown = object.cast::<IOleWindow>().map(|window| window.into()).or_else(|_| object.cast::<IThumbnailProvider>().map(|provider| provider.into())).unwrap();
@@ -77,6 +77,14 @@ fn unloading_follows_every_reference() {
         assert_eq!(state(), S_FALSE);
         drop(used);
         assert_eq!(state(), S_OK, "a used stream thumbnail");
+
+        for name in ["checker.png", "c.tga"] {
+            let used = with_stream(IMAGE_THUMBNAIL, &stream_of(&model(name)).unwrap()).unwrap();
+            picture(&used, 256).unwrap();
+            assert_eq!(state(), S_FALSE);
+            drop(used);
+            assert_eq!(state(), S_OK, "a used image thumbnail");
+        }
 
         let failed = with_stream(STREAM_THUMBNAIL, &memory_stream(b"nothing")).unwrap();
         assert!(thumbnail(&failed, 32).is_err());

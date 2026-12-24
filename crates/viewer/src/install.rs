@@ -3,6 +3,7 @@ use crate::package;
 use crate::system::wide;
 use anyhow::{Context, Result, ensure};
 use focusviewer::formats::{FORMATS, Format};
+use focusviewer::image::IMAGES;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,7 +21,7 @@ const PREVIEW_HOST: &str = "{6D2B5079-2F0B-48DD-AB7F-97CEC514D30B}";
 const PROGID: &str = "FocusViewer.Model";
 const NAME: &str = "FocusViewer";
 const EDITED: [&str; 5] = ["mtl", "bbmodel", "json", "jem", "jpm"];
-const HANDLERS: [(u64, &str); 4] = [(STREAM_THUMBNAIL, "thumbnails"), (FILE_THUMBNAIL, "thumbnails for models with other files"), (STREAM_PREVIEW, "preview"), (FILE_PREVIEW, "preview for models with other files")];
+const HANDLERS: [(u64, &str); 6] = [(STREAM_THUMBNAIL, "thumbnails"), (FILE_THUMBNAIL, "thumbnails for models with other files"), (STREAM_PREVIEW, "preview"), (FILE_PREVIEW, "preview for images and models with other files"), (IMAGE_THUMBNAIL, "thumbnails for images"), (TEXTURE_THUMBNAIL, "thumbnails for textures")];
 
 pub struct Place {
     pub software: String,
@@ -31,6 +32,7 @@ pub struct Place {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Choices {
     pub thumbnails: Vec<&'static str>,
+    pub first_frames: bool,
     pub opening: Vec<&'static str>,
     pub classic_menu: bool,
     pub new_menu: bool,
@@ -62,7 +64,16 @@ impl Place {
 
     fn slots_of(&self, format: &Format) -> [(String, u64); 2] {
         let (thumbnail, preview) = if format.needs_folder { (FILE_THUMBNAIL, FILE_PREVIEW) } else { (STREAM_THUMBNAIL, STREAM_PREVIEW) };
-        [(THUMBNAIL_SLOT, thumbnail), (PREVIEW_SLOT, preview)].map(|(slot, handler)| (self.classes(&format!(".{}\\ShellEx\\{slot}", format.extension)), handler))
+        [(THUMBNAIL_SLOT, thumbnail), (PREVIEW_SLOT, preview)].map(|(slot, handler)| (self.slot(format.extension, slot), handler))
+    }
+
+    fn slot(&self, extension: &str, slot: &str) -> String {
+        self.classes(&format!(".{extension}\\ShellEx\\{slot}"))
+    }
+
+    fn slots(&self) -> Vec<(&'static str, String, u64)> {
+        let models = FORMATS.iter().flat_map(|format| self.slots_of(format).map(|(slot, handler)| (format.extension, slot, handler)));
+        models.chain(IMAGES.into_iter().flat_map(|extension| [(THUMBNAIL_SLOT, IMAGE_THUMBNAIL), (PREVIEW_SLOT, FILE_PREVIEW)].map(|(slot, handler)| (extension, self.slot(extension, slot), handler)))).collect()
     }
 
     fn extension(&self, extension: &str) -> String {
@@ -109,13 +120,17 @@ fn extensions() -> impl Iterator<Item = &'static str> {
     FORMATS.iter().map(|format| format.extension)
 }
 
+fn with_thumbnails() -> impl Iterator<Item = &'static str> {
+    extensions().chain(IMAGES)
+}
+
 fn braced(id: &GUID) -> String {
     format!("{{{id:?}}}")
 }
 
-fn is_ours(class: &str, handler: u64) -> bool {
+fn is_ours(class: &str) -> bool {
     let start = "{00000000-0000-0000-".len();
-    class.get(..start) == braced(&class_id(handler, 0)).get(..start)
+    HANDLERS.iter().any(|(handler, _)| class.get(..start) == braced(&class_id(*handler, 0)).get(..start))
 }
 
 fn checked(result: WIN32_ERROR, key: &str) -> Result<()> {
@@ -211,16 +226,17 @@ pub fn current(place: &Place) -> Result<Option<Choices>> {
     if !is_installed(place)? {
         return Ok(None);
     }
-    let mut choices = Choices { thumbnails: Vec::new(), opening: Vec::new(), classic_menu: false, new_menu: place.menu && package::is_registered()?, updates: updates_on(place)? };
+    let mut choices = Choices { thumbnails: Vec::new(), first_frames: read_number(&place.own(), "FirstFrames")?.is_none_or(|value| value != 0), opening: Vec::new(), classic_menu: false, new_menu: place.menu && package::is_registered()?, updates: updates_on(place)? };
     for format in &FORMATS {
-        let [(slot, handler), _] = place.slots_of(format);
-        if read_text(&slot, "")?.is_some_and(|class| is_ours(&class, handler)) {
-            choices.thumbnails.push(format.extension);
-        }
         if read_text(&place.extension(format.extension), "")?.as_deref() == Some(PROGID) {
             choices.opening.push(format.extension);
         }
         choices.classic_menu |= read_text(&place.verb(format.extension), "")?.is_some();
+    }
+    for (extension, slot, _) in place.slots() {
+        if slot.ends_with(THUMBNAIL_SLOT) && read_text(&slot, "")?.is_some_and(|class| is_ours(&class)) {
+            choices.thumbnails.push(extension);
+        }
     }
     Ok(Some(choices))
 }
@@ -248,7 +264,7 @@ pub fn previous_version(place: &Place) -> Result<Option<String>> {
 pub fn new_formats(place: &Place) -> Result<Option<Vec<&'static str>>> {
     let Some(offered) = read_text(&place.own(), "Offered")? else { return Ok(None) };
     let offered: Vec<&str> = offered.split(',').collect();
-    Ok(Some(extensions().filter(|extension| !offered.contains(extension)).collect()))
+    Ok(Some(with_thumbnails().filter(|extension| !offered.contains(extension)).collect()))
 }
 
 pub fn field_of_view(place: &Place) -> Result<Option<u32>> {
@@ -265,7 +281,7 @@ pub(crate) fn checked_for_updates(place: &Place, at: SystemTime) -> Result<()> {
 
 pub fn defaults(place: &Place) -> Result<Choices> {
     let opening = extensions().filter(|extension| !EDITED.contains(extension)).collect();
-    Ok(Choices { thumbnails: extensions().collect(), opening, classic_menu: true, new_menu: place.menu && package::supported(), updates: true })
+    Ok(Choices { thumbnails: with_thumbnails().collect(), first_frames: true, opening, classic_menu: true, new_menu: place.menu && package::supported(), updates: true })
 }
 
 fn refresh_shell() {
@@ -459,7 +475,7 @@ pub fn install(from: &Path, place: &Place, choices: &Choices) -> Result<Installe
             write_text(&class, "AppID", PREVIEW_HOST)?;
             write_text(&place.windows("PreviewHandlers"), &braced(&id), &name)?;
         }
-        if handler == FILE_THUMBNAIL {
+        if handler == FILE_THUMBNAIL || handler == TEXTURE_THUMBNAIL {
             write_number(&class, "DisableProcessIsolation", 1)?;
         }
     }
@@ -476,13 +492,6 @@ pub fn install(from: &Path, place: &Place, choices: &Choices) -> Result<Installe
         let extension = format.extension;
         write_text(&place.list(extension), PROGID, "")?;
         write_text(&format!("{capabilities}\\FileAssociations"), &format!(".{extension}"), PROGID)?;
-        for (slot, handler) in place.slots_of(format) {
-            if choices.thumbnails.contains(&extension) {
-                take(place, &slot, &braced(&class_id(handler, build)), |class| is_ours(class, handler))?;
-            } else {
-                release(place, &slot, |class| is_ours(class, handler), true)?;
-            }
-        }
         if choices.opening.contains(&extension) {
             take(place, &place.extension(extension), PROGID, |class| class == PROGID)?;
         } else {
@@ -497,9 +506,18 @@ pub fn install(from: &Path, place: &Place, choices: &Choices) -> Result<Installe
             remove_tree(&verb)?;
         }
     }
+    for (extension, slot, handler) in place.slots() {
+        let handler = if choices.first_frames && extension == "png" && handler == IMAGE_THUMBNAIL { TEXTURE_THUMBNAIL } else { handler };
+        if choices.thumbnails.contains(&extension) {
+            take(place, &slot, &braced(&class_id(handler, build)), is_ours)?;
+        } else {
+            release(place, &slot, is_ours, true)?;
+        }
+    }
 
     write_number(&place.own(), "Updates", choices.updates.into())?;
-    write_text(&place.own(), "Offered", &extensions().collect::<Vec<_>>().join(","))?;
+    write_number(&place.own(), "FirstFrames", choices.first_frames.into())?;
+    write_text(&place.own(), "Offered", &with_thumbnails().collect::<Vec<_>>().join(","))?;
     let entry = place.uninstall_entry();
     write_text(&entry, "DisplayName", NAME)?;
     write_text(&entry, "DisplayVersion", env!("CARGO_PKG_VERSION"))?;
@@ -530,10 +548,10 @@ pub fn uninstall(place: &Place) -> Result<()> {
     if place.menu {
         package::unregister()?;
     }
+    for (_, slot, _) in place.slots() {
+        release(place, &slot, is_ours, true)?;
+    }
     for format in &FORMATS {
-        for (slot, handler) in place.slots_of(format) {
-            release(place, &slot, |class| is_ours(class, handler), true)?;
-        }
         release(place, &place.extension(format.extension), |class| class == PROGID, false)?;
         remove_value(&place.list(format.extension), PROGID)?;
         remove_tree(&place.verb(format.extension))?;
@@ -600,15 +618,14 @@ mod tests {
     }
 
     fn everything() -> Choices {
-        let all: Vec<&'static str> = extensions().collect();
-        Choices { thumbnails: all.clone(), opening: all, classic_menu: true, new_menu: false, updates: true }
+        Choices { thumbnails: with_thumbnails().collect(), first_frames: false, opening: extensions().collect(), classic_menu: true, new_menu: false, updates: true }
     }
 
     #[test]
     fn puts_everything_back() {
         let sandbox = Sandbox::new("back");
         let (from, place) = (&sandbox.from, &sandbox.place);
-        let slots: Vec<(String, u64)> = FORMATS.iter().flat_map(|format| place.slots_of(format)).collect();
+        let slots: Vec<(String, u64)> = place.slots().into_iter().map(|(_, slot, handler)| (slot, handler)).collect();
         write_text(&slots[0].0, "", OTHER).unwrap();
         let glb = place.extension("glb");
         write_text(&glb, "", "Other.Viewer").unwrap();
@@ -733,7 +750,7 @@ mod tests {
         assert_eq!(new_formats(place).unwrap(), Some(Vec::new()));
         write_text(&place.own(), "Offered", "glb,gltf,obj").unwrap();
         let new = new_formats(place).unwrap().unwrap();
-        assert!(new.contains(&"fbx") && new.contains(&"json") && !new.contains(&"glb") && !new.contains(&"obj"));
+        assert!(new.contains(&"fbx") && new.contains(&"json") && new.contains(&"png") && !new.contains(&"glb") && !new.contains(&"obj"));
         uninstall(place).unwrap();
         assert_eq!((previous_version(place).unwrap(), new_formats(place).unwrap()), (None, None));
     }
@@ -759,7 +776,7 @@ mod tests {
         write_text(&place.extension("glb"), "", "Other.Viewer").unwrap();
         write_text(&place.user_choice("stl"), "ProgId", "Other.Slicer").unwrap();
         let choices = defaults(place).unwrap();
-        assert_eq!(choices.thumbnails.len(), FORMATS.len());
+        assert_eq!(choices.thumbnails.len(), FORMATS.len() + IMAGES.len());
         let left: Vec<&str> = FORMATS.iter().map(|format| format.extension).filter(|extension| !choices.opening.contains(extension)).collect();
         assert_eq!(left, ["mtl", "bbmodel", "json", "jem", "jpm"]);
         assert!(choices.classic_menu && !choices.new_menu);
@@ -859,7 +876,7 @@ mod tests {
     }
 
     fn nothing() -> Choices {
-        Choices { thumbnails: Vec::new(), opening: Vec::new(), classic_menu: false, new_menu: false, updates: true }
+        Choices { thumbnails: Vec::new(), first_frames: false, opening: Vec::new(), classic_menu: false, new_menu: false, updates: true }
     }
 
     fn installed_library(place: &Place) -> PathBuf {
@@ -910,30 +927,38 @@ mod tests {
             text(place.verb(extension), "Icon", &format!("{program},0"));
             text(format!("{}\\command", place.verb(extension)), "", &format!("\"{program}\" \"%1\""));
         }
+        for extension in IMAGES {
+            text(place.classes(&format!(".{extension}\\ShellEx\\{THUMBNAIL_SLOT}")), "", &braced(&class_id(IMAGE_THUMBNAIL, build)));
+            text(place.classes(&format!(".{extension}\\ShellEx\\{PREVIEW_SLOT}")), "", &braced(&class_id(FILE_PREVIEW, build)));
+        }
         let entry = place.windows("Uninstall\\FocusViewer");
         text(entry.clone(), "DisplayName", "FocusViewer");
         text(entry.clone(), "DisplayVersion", env!("CARGO_PKG_VERSION"));
         text(entry.clone(), "DisplayIcon", &program);
         text(entry.clone(), "InstallLocation", &place.folder.display().to_string());
         text(entry.clone(), "UninstallString", &format!("\"{program}\" --uninstall"));
-        text(place.own(), "Offered", &FORMATS.iter().map(|format| format.extension).collect::<Vec<_>>().join(","));
+        text(place.own(), "Offered", &FORMATS.iter().map(|format| format.extension).chain(IMAGES).collect::<Vec<_>>().join(","));
         let mut number = |key: String, name: &str, value: u32| {
             expected.entry(sandbox.relative(&key)).or_default().insert(name.to_string(), Value::Number(value));
         };
-        number(place.classes(&format!("CLSID\\{}", braced(&class_id(FILE_THUMBNAIL, build)))), "DisableProcessIsolation", 1);
+        for handler in [FILE_THUMBNAIL, TEXTURE_THUMBNAIL] {
+            number(place.classes(&format!("CLSID\\{}", braced(&class_id(handler, build)))), "DisableProcessIsolation", 1);
+        }
         number(entry.clone(), "NoModify", 1);
         number(entry, "NoRepair", 1);
         number(place.own(), "Updates", 1);
+        number(place.own(), "FirstFrames", 0);
 
         same(&with_values(&sandbox.snapshot()), &expected);
-        assert_eq!(read_number(&place.classes(&format!("CLSID\\{}", braced(&class_id(STREAM_THUMBNAIL, build)))), "DisableProcessIsolation").unwrap(), None);
+        for handler in [STREAM_THUMBNAIL, IMAGE_THUMBNAIL] {
+            assert_eq!(read_number(&place.classes(&format!("CLSID\\{}", braced(&class_id(handler, build)))), "DisableProcessIsolation").unwrap(), None);
+        }
         for (handler, _) in HANDLERS {
-            assert!(is_ours(&braced(&class_id(handler, build)), handler));
+            assert!(is_ours(&braced(&class_id(handler, build))));
             assert_eq!(handler_of(&class_id(handler, build)), handler);
         }
-        assert!(!is_ours(&braced(&class_id(STREAM_PREVIEW, build)), STREAM_THUMBNAIL));
-        assert!(!is_ours(OTHER, STREAM_THUMBNAIL));
-        assert!(!is_ours("", STREAM_THUMBNAIL));
+        assert!(!is_ours(OTHER));
+        assert!(!is_ours(""));
         uninstall(place).unwrap();
     }
 
@@ -944,12 +969,12 @@ mod tests {
         let installed = install(from, place, &nothing()).unwrap();
         assert!(installed.chosen_elsewhere.is_empty() && !installed.menu_declined);
         for format in &FORMATS {
-            for (slot, _) in place.slots_of(format) {
-                assert_eq!(read_text(&slot, "").unwrap(), None);
-            }
             assert_eq!(read_text(&place.extension(format.extension), "").unwrap(), None);
             assert_eq!(read_text(&place.verb(format.extension), "").unwrap(), None);
             assert_eq!(read_text(&place.list(format.extension), PROGID).unwrap().as_deref(), Some(""));
+        }
+        for (_, slot, _) in place.slots() {
+            assert_eq!(read_text(&slot, "").unwrap(), None);
         }
         assert_eq!(read_text(&place.classes(PROGID), "").unwrap().as_deref(), Some("3D model"));
         let build = build_of(&installed_library(place)).unwrap();
@@ -1002,7 +1027,7 @@ mod tests {
         let [(thumbnail, _), _] = place.slots_of(glb());
         write_text(&thumbnail, "", OTHER).unwrap();
         let mut some = everything();
-        some.thumbnails.retain(|extension| *extension != "obj");
+        some.thumbnails.retain(|extension| !["obj", "gif"].contains(extension));
         some.opening.retain(|extension| *extension != "stl");
         install(from, place, &some).unwrap();
         let old = build_of(&installed_library(place)).unwrap();
@@ -1014,11 +1039,9 @@ mod tests {
         let new = build_of(&installed_library(place)).unwrap();
         assert_ne!(old, new);
         assert_eq!(current(place).unwrap(), Some(some.clone()));
-        for format in &FORMATS {
-            for (slot, handler) in place.slots_of(format) {
-                let expected = some.thumbnails.contains(&format.extension).then(|| braced(&class_id(handler, new)));
-                assert_eq!(read_text(&slot, "").unwrap(), expected, "{slot}");
-            }
+        for (extension, slot, handler) in place.slots() {
+            let expected = some.thumbnails.contains(&extension).then(|| braced(&class_id(handler, new)));
+            assert_eq!(read_text(&slot, "").unwrap(), expected, "{slot}");
         }
         for (handler, _) in HANDLERS {
             assert_eq!(read_text(&place.classes(&format!("CLSID\\{}", braced(&class_id(handler, old)))), "").unwrap(), None);
@@ -1138,6 +1161,71 @@ mod tests {
         assert_eq!(read_text(&thumbnail, "").unwrap().as_deref(), Some(later));
         assert_eq!(read_text(&preview, "").unwrap().as_deref(), Some(later));
         assert_eq!(read_text(&place.extension("glb"), "").unwrap().as_deref(), Some("Later.Viewer"));
+    }
+
+    #[test]
+    fn first_frames_change_the_png_handler_only() {
+        let sandbox = Sandbox::new("frames");
+        let (from, place) = (&sandbox.from, &sandbox.place);
+        write_text(&place.slot("png", THUMBNAIL_SLOT), "", OTHER).unwrap();
+        let handler = |extension: &str| {
+            let class = read_text(&place.slot(extension, THUMBNAIL_SLOT), "").unwrap().unwrap();
+            handler_of(&GUID::try_from(class.trim_matches(['{', '}'])).unwrap())
+        };
+        assert!(defaults(place).unwrap().first_frames);
+        for first_frames in [false, true, false, true] {
+            let choices = Choices { first_frames, ..everything() };
+            install(from, place, &choices).unwrap();
+            assert_eq!(current(place).unwrap(), Some(choices));
+            assert_eq!(handler("png"), if first_frames { TEXTURE_THUMBNAIL } else { IMAGE_THUMBNAIL });
+            for extension in IMAGES.into_iter().filter(|extension| *extension != "png") {
+                assert_eq!(handler(extension), IMAGE_THUMBNAIL, "{extension}");
+            }
+        }
+        install(from, place, &everything()).unwrap();
+        remove_value(&place.own(), "FirstFrames").unwrap();
+        assert!(current(place).unwrap().unwrap().first_frames, "an install from before the setting gets the default");
+        let without = Choices { thumbnails: vec!["glb"], first_frames: true, ..everything() };
+        install(from, place, &without).unwrap();
+        assert_eq!(current(place).unwrap(), Some(without));
+        assert_eq!(read_text(&place.slot("png", THUMBNAIL_SLOT), "").unwrap().as_deref(), Some(OTHER));
+        install(from, place, &Choices { first_frames: true, ..everything() }).unwrap();
+        uninstall(place).unwrap();
+        assert_eq!(read_text(&place.slot("png", THUMBNAIL_SLOT), "").unwrap().as_deref(), Some(OTHER));
+    }
+
+    #[test]
+    fn images_get_thumbnails_and_previews_and_give_back_the_handlers_before() {
+        let sandbox = Sandbox::new("images");
+        let (from, place) = (&sandbox.from, &sandbox.place);
+        let slots = [THUMBNAIL_SLOT, PREVIEW_SLOT].map(|slot| place.slot("webp", slot));
+        for slot in &slots {
+            write_text(slot, "", OTHER).unwrap();
+        }
+        write_text(&place.extension("png"), "", "Other.Images").unwrap();
+        install(from, place, &everything()).unwrap();
+        for slot in &slots {
+            assert!(is_ours(&read_text(slot, "").unwrap().unwrap()), "{slot}");
+        }
+        assert_eq!(read_text(&place.extension("png"), "").unwrap().as_deref(), Some("Other.Images"));
+        for extension in IMAGES {
+            assert_eq!(read_text(&place.list(extension), PROGID).unwrap(), None, "{extension}");
+            assert_eq!(read_text(&place.verb(extension), "").unwrap(), None, "{extension}");
+        }
+        let models = Choices { thumbnails: extensions().collect(), ..everything() };
+        install(from, place, &models).unwrap();
+        assert_eq!(current(place).unwrap(), Some(models));
+        for slot in &slots {
+            assert_eq!(read_text(slot, "").unwrap().as_deref(), Some(OTHER), "{slot}");
+        }
+        for slot in [THUMBNAIL_SLOT, PREVIEW_SLOT] {
+            assert_eq!(read_text(&place.slot("png", slot), "").unwrap(), None, "{slot}");
+        }
+        install(from, place, &everything()).unwrap();
+        uninstall(place).unwrap();
+        for slot in &slots {
+            assert_eq!(read_text(slot, "").unwrap().as_deref(), Some(OTHER), "{slot}");
+        }
     }
 
     #[test]

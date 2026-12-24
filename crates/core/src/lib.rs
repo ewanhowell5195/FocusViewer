@@ -4,6 +4,7 @@ pub mod formats;
 pub mod gltf;
 pub mod gpu;
 pub mod image;
+pub mod picture;
 pub mod render;
 pub mod rig;
 pub mod scene;

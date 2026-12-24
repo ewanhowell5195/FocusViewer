@@ -11,8 +11,8 @@ FocusViewer needs Windows 10 or 11 on an x64 PC. The exe is not signed, so Windo
 
 FocusViewer installs to `%LOCALAPPDATA%\Programs\FocusViewer`. For each format you can choose:
 
-- **Thumbnails**: Explorer thumbnails and the preview pane
-- **Opening**: double clicking the file opens it in FocusViewer
+- **Thumbnails**: Explorer thumbnails, and the preview pane
+- **Opening**: double clicking the file opens it in FocusViewer, for models only
 
 You can also add Preview with FocusViewer to the right click menu, in the classic menu, the Windows 11 menu, or both. The first time you add it to the Windows 11 menu, it asks for admin approval.
 
@@ -59,6 +59,14 @@ Minecraft files load their parents and textures from the resource pack they are 
 
 Other JSON files open as formatted text and keep their normal icon.
 
+### Images
+
+FocusViewer also makes thumbnails and previews for `.png`, `.gif`, `.bmp`, `.webp` and `.tga` images. Images smaller than the thumbnail are scaled up to fill it, with crisp pixels. Larger images look the same as they do without FocusViewer.
+
+Animated `.png`, `.gif` and `.webp` images play in the preview pane, and so do Minecraft textures with a `.png.mcmeta` animation file.
+
+Thumbnails of animated Minecraft textures only show the first frame. To show the whole strip, untick Only show the first frame in thumbnails in the settings.
+
 ## Controls
 
 | Input | Action |
@@ -77,7 +85,7 @@ Other JSON files open as formatted text and keep their normal icon.
 | `M` | Show the model's materials as a grid of cubes |
 | `[` and `]` | Narrower or wider FOV, down to orthographic |
 | `B` | Light or dark background |
-| `I` | Model details |
+| `I` | Details |
 | `Ctrl+C` | Copy image |
 
 To hide a material, untick it under Materials in the right click menu. It stays hidden when you move to another model with a material of the same name.

@@ -37,15 +37,28 @@ impl Updates for Fake {
     }
 }
 
-const ROWS: [(&str, &str); 4] = [("glb", "glTF model, binary"), ("obj", "Wavefront OBJ model"), ("json", "Minecraft Java model, blockstate or item definition, or Bedrock geometry"), ("jpm", "OptiFine entity part")];
+const ROWS: [(&str, &str); 5] = [("glb", "glTF model, binary"), ("obj", "Wavefront OBJ model"), ("json", "Minecraft Java model, blockstate or item definition, or Bedrock geometry"), ("jpm", "OptiFine entity part"), ("png", "PNG image")];
 
 fn extensions() -> Vec<&'static str> {
     ROWS.iter().map(|(extension, _)| *extension).collect()
 }
 
+fn tab_of(extension: &str) -> Tab {
+    match extension {
+        "png" => Tab::Images,
+        "json" | "jpm" => Tab::Minecraft,
+        _ => Tab::Models,
+    }
+}
+
+fn openable() -> Vec<&'static str> {
+    extensions().into_iter().filter(|extension| *extension != "png").collect()
+}
+
 fn form(thumbnails: &[&str], opening: &[&str]) -> Form {
     Form {
-        rows: ROWS.iter().map(|(extension, description)| Row { extension, description, thumbnails: thumbnails.contains(extension), opening: opening.contains(extension) }).collect(),
+        rows: ROWS.iter().map(|(extension, description)| Row { tab: tab_of(extension), extension, description, thumbnails: thumbnails.contains(extension), opening: openable().contains(extension).then(|| opening.contains(extension)) }).collect(),
+        first_frames: false,
         classic_menu: false,
         new_menu: Some(NewMenu { on: true, needs_admin: false }),
         updates: true,
@@ -61,7 +74,7 @@ fn sample() -> Form {
 }
 
 fn sample_picked() -> Picked {
-    Picked { thumbnails: vec!["glb", "json"], opening: vec!["obj"], classic_menu: false, new_menu: true, updates: true }
+    Picked { thumbnails: vec!["glb", "json"], first_frames: false, opening: vec!["obj"], classic_menu: false, new_menu: true, updates: true }
 }
 
 struct Session {
@@ -186,6 +199,15 @@ impl Session {
         unsafe { invoke.Invoke() }.unwrap();
     }
 
+    fn open_tab(&self, tab: Tab) {
+        let name = format!("{tab:?}");
+        let item = self.all().into_iter().find(|element| unsafe { element.CurrentName() }.is_ok_and(|found| found == name) && unsafe { element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) }.is_ok());
+        let select: IUIAutomationSelectionItemPattern = unsafe { item.expect("the tab is missing").GetCurrentPatternAs(UIA_SelectionItemPatternId) }.unwrap();
+        unsafe { select.Select() }.unwrap();
+        let shown = if tab == Tab::General { UPDATES.into() } else { all_thumbnails_id(tab) };
+        self.wait(&shown);
+    }
+
     fn name(&self, id: &str) -> String {
         unsafe { self.wait(id).CurrentName() }.unwrap().display().to_string()
     }
@@ -215,20 +237,29 @@ fn applied(picked: Picked) -> Option<String> {
 #[test]
 fn shows_the_given_choices_and_applies_them() {
     let Some(session) = open("shows_the_given_choices_and_applies_them", sample) else { return };
-    for extension in extensions() {
-        assert_eq!(session.ticked(&thumbnails_id(extension)), Some(["glb", "json"].contains(&extension)), "{extension}");
-        assert_eq!(session.ticked(&opening_id(extension)), Some(extension == "obj"), "{extension}");
+    for (tab, thumbnails, opening) in [(Tab::Models, None, Some(None)), (Tab::Minecraft, None, Some(Some(false))), (Tab::Images, Some(false), None)] {
+        session.open_tab(tab);
+        for (extension, description) in ROWS {
+            assert_eq!(session.named(description).is_some(), tab_of(extension) == tab, "{description} on {tab:?}");
+        }
+        for extension in extensions().into_iter().filter(|extension| tab_of(extension) == tab) {
+            assert_eq!(session.ticked(&thumbnails_id(extension)), Some(["glb", "json"].contains(&extension)), "{extension}");
+        }
+        for extension in openable().into_iter().filter(|extension| tab_of(extension) == tab) {
+            assert_eq!(session.ticked(&opening_id(extension)), Some(extension == "obj"), "{extension}");
+        }
+        assert_eq!(session.ticked(&all_thumbnails_id(tab)), thumbnails, "{tab:?}");
+        assert_eq!(session.find(&all_opening_id(tab)).map(|_| session.ticked(&all_opening_id(tab))), opening, "{tab:?}");
     }
-    assert_eq!(session.ticked(ALL_THUMBNAILS), None);
-    assert_eq!(session.ticked(ALL_OPENING), None);
+    assert!(session.find(&opening_id("png")).is_none());
+    session.open_tab(Tab::Minecraft);
+    assert_eq!(session.ticked(FIRST_FRAMES), Some(false));
+    session.open_tab(Tab::General);
     assert_eq!(session.ticked(CLASSIC), Some(false));
     assert_eq!(session.ticked(NEW_MENU), Some(true));
     assert_eq!(session.ticked(UPDATES), Some(true));
     assert_eq!(session.name(APPLY), "Install");
     assert!(session.find(UNINSTALL).is_none());
-    for (_, description) in ROWS {
-        assert!(session.named(description).is_some(), "{description}");
-    }
     session.invoke(APPLY);
     session.dismiss(DONE_TITLE);
     assert_eq!(session.finish(), applied(sample_picked()));
@@ -236,63 +267,100 @@ fn shows_the_given_choices_and_applies_them() {
 
 #[test]
 fn everything_can_start_ticked() {
-    let Some(session) = open("everything_can_start_ticked", || Form { classic_menu: true, ..form(&extensions(), &extensions()) }) else { return };
-    assert_eq!(session.ticked(ALL_THUMBNAILS), Some(true));
-    assert_eq!(session.ticked(ALL_OPENING), Some(true));
+    let Some(session) = open("everything_can_start_ticked", || Form { first_frames: true, classic_menu: true, ..form(&extensions(), &openable()) }) else { return };
+    assert_eq!(session.ticked(&all_thumbnails_id(Tab::Models)), Some(true));
+    assert_eq!(session.ticked(&all_opening_id(Tab::Models)), Some(true));
+    session.open_tab(Tab::Images);
+    assert_eq!(session.ticked(&all_thumbnails_id(Tab::Images)), Some(true));
+    session.open_tab(Tab::Minecraft);
+    assert_eq!(session.ticked(&all_thumbnails_id(Tab::Minecraft)), Some(true));
+    assert_eq!(session.ticked(&all_opening_id(Tab::Minecraft)), Some(true));
+    assert_eq!(session.ticked(FIRST_FRAMES), Some(true));
+    assert!(session.find(TURN_ON_PNG).is_none());
+    session.open_tab(Tab::General);
     assert_eq!(session.ticked(CLASSIC), Some(true));
     session.invoke(APPLY);
     session.dismiss(DONE_TITLE);
-    assert_eq!(session.finish(), applied(Picked { thumbnails: extensions(), opening: extensions(), classic_menu: true, new_menu: true, updates: true }));
+    assert_eq!(session.finish(), applied(Picked { thumbnails: extensions(), first_frames: true, opening: openable(), classic_menu: true, new_menu: true, updates: true }));
 }
 
 #[test]
 fn everything_can_start_unticked() {
     let Some(session) = open("everything_can_start_unticked", || Form { new_menu: Some(NewMenu { on: false, needs_admin: false }), updates: false, ..form(&[], &[]) }) else { return };
-    assert_eq!(session.ticked(ALL_THUMBNAILS), Some(false));
-    assert_eq!(session.ticked(ALL_OPENING), Some(false));
+    assert_eq!(session.ticked(&all_thumbnails_id(Tab::Models)), Some(false));
+    assert_eq!(session.ticked(&all_opening_id(Tab::Models)), Some(false));
+    session.open_tab(Tab::General);
     assert_eq!(session.ticked(NEW_MENU), Some(false));
     assert_eq!(session.ticked(UPDATES), Some(false));
     session.invoke(APPLY);
     session.dismiss(DONE_TITLE);
-    assert_eq!(session.finish(), applied(Picked { thumbnails: vec![], opening: vec![], classic_menu: false, new_menu: false, updates: false }));
+    assert_eq!(session.finish(), applied(Picked { thumbnails: vec![], first_frames: false, opening: vec![], classic_menu: false, new_menu: false, updates: false }));
 }
 
 #[test]
 fn column_headers_tick_and_clear_only_their_own_column() {
     let Some(session) = open("column_headers_tick_and_clear_only_their_own_column", sample) else { return };
-    session.toggle(ALL_THUMBNAILS);
-    assert_eq!(session.ticked(ALL_THUMBNAILS), Some(true));
-    assert!(extensions().iter().all(|extension| session.ticked(&thumbnails_id(extension)) == Some(true)));
-    assert_eq!(session.ticked(ALL_OPENING), None);
-    assert!(extensions().iter().all(|extension| session.ticked(&opening_id(extension)) == Some(*extension == "obj")));
-    session.toggle(ALL_THUMBNAILS);
-    assert_eq!(session.ticked(ALL_THUMBNAILS), Some(false));
-    assert!(extensions().iter().all(|extension| session.ticked(&thumbnails_id(extension)) == Some(false)));
+    let (thumbnails, opening) = (all_thumbnails_id(Tab::Models), all_opening_id(Tab::Models));
+    let both = |on: bool| ["glb", "obj"].iter().all(|extension| session.ticked(&thumbnails_id(extension)) == Some(on));
+    session.toggle(&thumbnails);
+    assert_eq!(session.ticked(&thumbnails), Some(true));
+    assert!(both(true));
+    assert_eq!(session.ticked(&opening), None);
+    assert_eq!((session.ticked(&opening_id("glb")), session.ticked(&opening_id("obj"))), (Some(false), Some(true)));
+    session.toggle(&thumbnails);
+    assert_eq!(session.ticked(&thumbnails), Some(false));
+    assert!(both(false));
     session.toggle(&thumbnails_id("obj"));
-    assert_eq!(session.ticked(ALL_THUMBNAILS), None);
-    session.toggle(ALL_OPENING);
-    assert_eq!(session.ticked(ALL_OPENING), Some(true));
+    assert_eq!(session.ticked(&thumbnails), None);
+    session.toggle(&opening);
+    assert_eq!(session.ticked(&opening), Some(true));
+    session.open_tab(Tab::Minecraft);
+    session.toggle(&all_opening_id(Tab::Minecraft));
+    assert_eq!(session.ticked(&all_thumbnails_id(Tab::Minecraft)), None);
     session.invoke(APPLY);
     session.dismiss(DONE_TITLE);
-    assert_eq!(session.finish(), applied(Picked { thumbnails: vec!["obj"], opening: extensions(), ..sample_picked() }));
+    assert_eq!(session.finish(), applied(Picked { thumbnails: vec!["obj", "json"], opening: openable(), ..sample_picked() }));
+}
+
+#[test]
+fn the_minecraft_tab_can_turn_on_png() {
+    let Some(session) = open("the_minecraft_tab_can_turn_on_png", sample) else { return };
+    session.open_tab(Tab::Minecraft);
+    session.invoke(TURN_ON_PNG);
+    assert_eq!(session.ticked(&thumbnails_id("png")), Some(true));
+    assert_eq!(session.ticked(&all_thumbnails_id(Tab::Images)), Some(true));
+    session.open_tab(Tab::Minecraft);
+    assert!(session.find(TURN_ON_PNG).is_none());
+    session.open_tab(Tab::Images);
+    session.toggle(&thumbnails_id("png"));
+    session.open_tab(Tab::Minecraft);
+    session.invoke(TURN_ON_PNG);
+    session.invoke(APPLY);
+    session.dismiss(DONE_TITLE);
+    assert_eq!(session.finish(), applied(Picked { thumbnails: vec!["glb", "json", "png"], ..sample_picked() }));
 }
 
 #[test]
 fn clicked_boxes_are_what_gets_applied() {
     let Some(session) = open("clicked_boxes_are_what_gets_applied", sample) else { return };
     session.toggle(&thumbnails_id("glb"));
-    session.toggle(&thumbnails_id("jpm"));
+    session.open_tab(Tab::Images);
+    session.toggle(&thumbnails_id("png"));
+    session.open_tab(Tab::Minecraft);
     session.toggle(&opening_id("json"));
+    session.toggle(FIRST_FRAMES);
+    session.open_tab(Tab::General);
     session.toggle(CLASSIC);
     session.toggle(NEW_MENU);
     session.invoke(APPLY);
     session.dismiss(DONE_TITLE);
-    assert_eq!(session.finish(), applied(Picked { thumbnails: vec!["json", "jpm"], opening: vec!["obj", "json"], classic_menu: true, new_menu: false, updates: true }));
+    assert_eq!(session.finish(), applied(Picked { thumbnails: vec!["json", "png"], first_frames: true, opening: vec!["obj", "json"], classic_menu: true, new_menu: false, updates: true }));
 }
 
 #[test]
 fn updates_can_be_turned_off() {
     let Some(session) = open("updates_can_be_turned_off", sample) else { return };
+    session.open_tab(Tab::General);
     session.toggle(UPDATES);
     session.invoke(APPLY);
     session.dismiss(DONE_TITLE);
@@ -302,18 +370,21 @@ fn updates_can_be_turned_off() {
 #[test]
 fn the_windows_11_box_asks_for_admin_when_it_has_to() {
     let Some(session) = open("the_windows_11_box_asks_for_admin_when_it_has_to", || Form { new_menu: Some(NewMenu { on: true, needs_admin: true }), ..sample() }) else { return };
+    session.open_tab(Tab::General);
     assert_eq!(session.name(NEW_MENU), NEW_MENU_ADMIN_TEXT);
 }
 
 #[test]
 fn the_windows_11_box_skips_the_admin_note_when_it_is_not_needed() {
     let Some(session) = open("the_windows_11_box_skips_the_admin_note_when_it_is_not_needed", sample) else { return };
+    session.open_tab(Tab::General);
     assert_eq!(session.name(NEW_MENU), NEW_MENU_TEXT);
 }
 
 #[test]
 fn the_windows_11_box_is_missing_where_it_is_unsupported() {
     let Some(session) = open("the_windows_11_box_is_missing_where_it_is_unsupported", || Form { new_menu: None, ..sample() }) else { return };
+    session.open_tab(Tab::General);
     assert!(session.find(NEW_MENU).is_none());
     session.invoke(APPLY);
     session.dismiss(DONE_TITLE);
@@ -337,6 +408,7 @@ fn a_new_build_offers_update_and_uninstall() {
 #[test]
 fn cancel_changes_nothing() {
     let Some(session) = open("cancel_changes_nothing", sample) else { return };
+    session.open_tab(Tab::General);
     session.toggle(UPDATES);
     session.invoke(CANCEL);
     assert_eq!(session.finish(), None);
@@ -412,18 +484,21 @@ fn every_label_fits_in_the_window() {
     let Some(session) = open("every_label_fits_in_the_window", || Form { installed: true, new_menu: Some(NewMenu { on: true, needs_admin: true }), ..sample() }) else { return };
     let window = unsafe { session.root.CurrentBoundingRectangle() }.unwrap();
     let mut labels = 0;
-    for element in session.all() {
-        let kind = unsafe { element.CurrentControlType() }.unwrap();
-        if kind != UIA_TextControlTypeId && kind != UIA_CheckBoxControlTypeId && kind != UIA_ButtonControlTypeId {
-            continue;
+    for tab in TABS {
+        session.open_tab(tab);
+        for element in session.all() {
+            let kind = unsafe { element.CurrentControlType() }.unwrap();
+            if kind != UIA_TextControlTypeId && kind != UIA_CheckBoxControlTypeId && kind != UIA_ButtonControlTypeId {
+                continue;
+            }
+            let name = unsafe { element.CurrentName() }.unwrap().display().to_string();
+            let area = unsafe { element.CurrentBoundingRectangle() }.unwrap();
+            if area.right <= area.left {
+                continue;
+            }
+            assert!(area.left >= window.left && area.right <= window.right, "{name} spills out of the window: {area:?} in {window:?}");
+            labels += 1;
         }
-        let name = unsafe { element.CurrentName() }.unwrap().display().to_string();
-        let area = unsafe { element.CurrentBoundingRectangle() }.unwrap();
-        if area.right <= area.left {
-            continue;
-        }
-        assert!(area.left >= window.left && area.right <= window.right, "{name} spills out of the window: {area:?} in {window:?}");
-        labels += 1;
     }
     assert!(labels > ROWS.len() * 4, "only {labels} labels were found");
 }
@@ -431,6 +506,7 @@ fn every_label_fits_in_the_window() {
 #[test]
 fn only_an_installed_copy_can_check_for_updates() {
     let Some(session) = open("only_an_installed_copy_can_check_for_updates", sample) else { return };
+    session.open_tab(Tab::General);
     assert!(session.find(CHECK_UPDATES).is_none());
     session.close();
     assert_eq!(session.finish(), None);
@@ -439,6 +515,7 @@ fn only_an_installed_copy_can_check_for_updates() {
 #[test]
 fn checking_for_updates_says_when_it_is_up_to_date() {
     let Some(session) = open_updating("checking_for_updates_says_when_it_is_up_to_date", installed_form, done(DONE_TITLE, DONE_TEXT), Ok(None)) else { return };
+    session.open_tab(Tab::General);
     assert_eq!(session.name(CHECK_UPDATES), CHECK_UPDATES_TEXT);
     session.invoke(CHECK_UPDATES);
     session.wait_until(UP_TO_DATE, || session.named(UP_TO_DATE));
@@ -452,6 +529,7 @@ fn checking_for_updates_says_when_it_is_up_to_date() {
 fn a_found_update_asks_first_then_installs() {
     let Some(session) = open_updating("a_found_update_asks_first_then_installs", installed_form, done(DONE_TITLE, DONE_TEXT), Ok(Some("9.9.9"))) else { return };
     let title = available_title("9.9.9");
+    session.open_tab(Tab::General);
     session.invoke(CHECK_UPDATES);
     session.wait_until(&title, || session.named(&title));
     assert!(session.named(&available_text(VERSION, "9.9.9")).is_some(), "the question does not give both versions");
@@ -468,6 +546,7 @@ fn a_found_update_asks_first_then_installs() {
 #[test]
 fn a_failed_update_check_says_why() {
     let Some(session) = open_updating("a_failed_update_check_says_why", installed_form, done(DONE_TITLE, DONE_TEXT), Err("GitHub could not be reached")) else { return };
+    session.open_tab(Tab::General);
     session.invoke(CHECK_UPDATES);
     session.wait_until(CHECK_FAILED, || session.named(CHECK_FAILED));
     session.dismiss("GitHub could not be reached");

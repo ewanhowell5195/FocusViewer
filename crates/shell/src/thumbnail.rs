@@ -1,6 +1,9 @@
 use crate::{Using, failed, read_all, this_library};
 use anyhow::{Context, Result, anyhow, ensure};
+use focusviewer::formats::strip;
 use focusviewer::gpu::Gpu;
+use focusviewer::image::{Pixels, decode, fit};
+use focusviewer::picture::meta_path;
 use focusviewer::render::{Renderer, thumbnail};
 use focusviewer::scene::Scene;
 use std::cell::RefCell;
@@ -14,15 +17,18 @@ use std::sync::{Mutex, PoisonError};
 use viewer::handlers::PROGRAM;
 use viewer::thumbnails::{SERVE, ask};
 use windows::Win32::Foundation::{E_POINTER, E_UNEXPECTED};
-use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, HBITMAP};
-use windows::Win32::System::Com::IStream;
+use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GetDIBits, GetObjectW, HBITMAP};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, STREAM_SEEK_SET};
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW};
 use windows::Win32::UI::Shell::PropertiesSystem::{IInitializeWithFile, IInitializeWithFile_Impl, IInitializeWithStream, IInitializeWithStream_Impl};
-use windows::Win32::UI::Shell::{IThumbnailProvider, IThumbnailProvider_Impl, WTS_ALPHATYPE, WTSAT_ARGB};
-use windows::core::{PCWSTR, Ref, implement};
+use windows::Win32::UI::Shell::{IThumbnailProvider, IThumbnailProvider_Impl, SHCreateMemStream, WTS_ALPHATYPE, WTSAT_ARGB};
+use windows::core::{GUID, Interface, Owned, PCWSTR, Ref, implement};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LARGEST: u32 = 2560;
+const WINDOWS_IMAGES: GUID = GUID::from_u128(0xc7657c4a_9f68_40fa_a4df_96bc08eb3551);
+
+type Thumbnail = (Owned<HBITMAP>, WTS_ALPHATYPE);
 
 struct Shared(Option<Renderer>);
 
@@ -41,24 +47,34 @@ static HELPER: Mutex<Option<Helper>> = Mutex::new(None);
 #[implement(IInitializeWithStream, IThumbnailProvider)]
 pub struct StreamThumbnail {
     stream: RefCell<Option<IStream>>,
+    draw: fn(&IStream, u32) -> Result<Thumbnail>,
     _using: Using,
 }
 
 #[implement(IInitializeWithFile, IThumbnailProvider)]
 pub struct FileThumbnail {
     path: RefCell<Option<PathBuf>>,
+    draw: fn(&Path, u32) -> Result<Thumbnail>,
     _using: Using,
 }
 
 impl StreamThumbnail {
-    pub fn new() -> Self {
-        Self { stream: RefCell::new(None), _using: Using::new() }
+    pub fn models() -> Self {
+        Self { stream: RefCell::new(None), draw: |stream, size| square(&render(read_all(stream)?, size)?, size), _using: Using::new() }
+    }
+
+    pub fn images() -> Self {
+        Self { stream: RefCell::new(None), draw: image, _using: Using::new() }
     }
 }
 
 impl FileThumbnail {
-    pub fn new() -> Self {
-        Self { path: RefCell::new(None), _using: Using::new() }
+    pub fn models() -> Self {
+        Self { path: RefCell::new(None), draw: |path, size| square(&render_outside(path, size)?, size), _using: Using::new() }
+    }
+
+    pub fn textures() -> Self {
+        Self { path: RefCell::new(None), draw: texture, _using: Using::new() }
     }
 }
 
@@ -116,27 +132,105 @@ fn render_outside(path: &Path, size: u32) -> Result<Vec<u8>> {
     }
 }
 
-fn bitmap(pixels: &[u8], size: u32) -> Result<HBITMAP> {
-    ensure!(pixels.len() == size as usize * size as usize * 4, "the thumbnail is the wrong size");
-    let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: size as i32, biHeight: -(size as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+fn top_down(width: u32, height: u32) -> BITMAPINFO {
+    BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width as i32, biHeight: -(height as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() }
+}
+
+fn bitmap(pixels: &[u8], width: u32, height: u32) -> Result<Thumbnail> {
+    ensure!(pixels.len() == width as usize * height as usize * 4, "the thumbnail is the wrong size");
     let mut bits: *mut c_void = std::ptr::null_mut();
     unsafe {
-        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let bitmap = Owned::new(CreateDIBSection(None, &top_down(width, height), DIB_RGB_COLORS, &mut bits, None, 0)?);
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
-        Ok(bitmap)
+        Ok((bitmap, WTSAT_ARGB))
     }
 }
 
-fn provide(size: u32, out: *mut HBITMAP, alpha: *mut WTS_ALPHATYPE, draw: impl FnOnce(u32) -> Result<Vec<u8>>) -> windows::core::Result<()> {
+fn square(pixels: &[u8], size: u32) -> Result<Thumbnail> {
+    bitmap(pixels, size, size)
+}
+
+fn from_windows(stream: &IStream, size: u32) -> windows::core::Result<Thumbnail> {
+    let (mut made, mut alpha) = (HBITMAP::default(), WTS_ALPHATYPE::default());
+    unsafe {
+        let provider: IThumbnailProvider = CoCreateInstance(&WINDOWS_IMAGES, None, CLSCTX_INPROC_SERVER)?;
+        provider.cast::<IInitializeWithStream>()?.Initialize(stream, 0)?;
+        provider.GetThumbnail(size, &mut made, &mut alpha)?;
+        Ok((Owned::new(made), alpha))
+    }
+}
+
+fn size_of_bitmap(bitmap: HBITMAP) -> Result<(u32, u32)> {
+    let mut about = BITMAP::default();
+    ensure!(unsafe { GetObjectW(bitmap.into(), size_of::<BITMAP>() as i32, Some(&mut about as *mut BITMAP as *mut c_void)) } != 0, "the thumbnail from Windows has no size");
+    Ok((about.bmWidth as u32, about.bmHeight.unsigned_abs()))
+}
+
+fn read_bitmap(bitmap: HBITMAP, width: u32, height: u32) -> Result<Vec<u8>> {
+    let mut pixels = vec![0; width as usize * height as usize * 4];
+    let lines = unsafe {
+        let screen = CreateCompatibleDC(None);
+        let lines = GetDIBits(screen, bitmap, 0, height, Some(pixels.as_mut_ptr() as *mut c_void), &mut top_down(width, height), DIB_RGB_COLORS);
+        let _ = DeleteDC(screen);
+        lines
+    };
+    ensure!(lines as u32 == height, "the thumbnail from Windows could not be read");
+    Ok(pixels)
+}
+
+fn bgra(mut pixels: Pixels) -> Pixels {
+    pixels.rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel.swap(0, 2));
+    pixels
+}
+
+fn fitted(source: &Pixels, size: u32) -> Result<Thumbnail> {
+    let fitted = fit(source, size);
+    bitmap(&fitted.rgba, fitted.width, fitted.height)
+}
+
+fn image(stream: &IStream, size: u32) -> Result<Thumbnail> {
+    let source = match from_windows(stream, size) {
+        Ok((made, alpha)) => {
+            let (width, height) = size_of_bitmap(*made)?;
+            if width.max(height) >= size {
+                return Ok((made, alpha));
+            }
+            let mut bgra = read_bitmap(*made, width, height)?;
+            if alpha != WTSAT_ARGB {
+                bgra.iter_mut().skip(3).step_by(4).for_each(|alpha| *alpha = 255);
+            }
+            Pixels { width, height, rgba: bgra }
+        }
+        Err(_) => {
+            unsafe { stream.Seek(0, STREAM_SEEK_SET, None)? };
+            bgra(decode(&read_all(stream)?)?)
+        }
+    };
+    fitted(&source, size)
+}
+
+fn texture(path: &Path, size: u32) -> Result<Thumbnail> {
+    let bytes = std::fs::read(path)?;
+    if let Ok(meta) = std::fs::read(meta_path(path)) {
+        let source = decode(&bytes)?;
+        if let Some(strip) = strip(source.width, source.height, &meta) {
+            return fitted(&bgra(source.crop(strip.first())), size);
+        }
+    }
+    image(&unsafe { SHCreateMemStream(Some(&bytes)) }.context("the file is too large to read")?, size)
+}
+
+fn provide(size: u32, out: *mut HBITMAP, alpha: *mut WTS_ALPHATYPE, draw: impl FnOnce(u32) -> Result<Thumbnail>) -> windows::core::Result<()> {
     if out.is_null() || alpha.is_null() {
         return Err(E_POINTER.into());
     }
     let size = size.clamp(16, LARGEST);
-    let made = catch_unwind(AssertUnwindSafe(|| bitmap(&draw(size)?, size))).unwrap_or_else(|_| Err(anyhow!("the file could not be handled"))).map_err(failed)?;
+    let (made, kind) = catch_unwind(AssertUnwindSafe(|| draw(size))).unwrap_or_else(|_| Err(anyhow!("the file could not be handled"))).map_err(failed)?;
     unsafe {
-        *out = made;
-        *alpha = WTSAT_ARGB;
+        *out = *made;
+        *alpha = kind;
     }
+    std::mem::forget(made);
     Ok(())
 }
 
@@ -153,7 +247,7 @@ impl IThumbnailProvider_Impl for StreamThumbnail_Impl {
             return Err(E_POINTER.into());
         }
         let stream = self.stream.borrow_mut().take().ok_or(E_UNEXPECTED)?;
-        provide(size, out, alpha, |size| render(read_all(&stream)?, size))
+        provide(size, out, alpha, |size| (self.draw)(&stream, size))
     }
 }
 
@@ -167,6 +261,6 @@ impl IInitializeWithFile_Impl for FileThumbnail_Impl {
 impl IThumbnailProvider_Impl for FileThumbnail_Impl {
     fn GetThumbnail(&self, size: u32, out: *mut HBITMAP, alpha: *mut WTS_ALPHATYPE) -> windows::core::Result<()> {
         let path = self.path.borrow().clone().ok_or(E_UNEXPECTED)?;
-        provide(size, out, alpha, |size| render_outside(&path, size))
+        provide(size, out, alpha, |size| (self.draw)(&path, size))
     }
 }

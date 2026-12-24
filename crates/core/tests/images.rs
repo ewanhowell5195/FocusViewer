@@ -1,6 +1,6 @@
 mod common;
 
-use focusviewer::image::{Feed, Pixels, Source, decode, encode_png, produce};
+use focusviewer::image::{Feed, Pixels, Source, decode, encode_png, fit, produce};
 
 fn pixel(pixels: &Pixels, x: u32, y: u32) -> [u8; 4] {
     let at = ((y * pixels.width + x) * 4) as usize;
@@ -350,4 +350,53 @@ fn produced_sources() {
     assert_eq!(produce(&[Source::File(path)], 0).unwrap().rgba, decode(&red).unwrap().rgba);
     let broken = folder.write("broken.png", b"\x89PNG nope");
     assert!(format!("{:#}", produce(&[Source::File(broken)], 0).err().unwrap()).contains("broken.png"));
+}
+
+fn picture(width: u32, height: u32, colors: &[[u8; 4]]) -> Pixels {
+    Pixels { width, height, rgba: colors.concat() }
+}
+
+#[test]
+fn whole_steps_up_repeat_every_pixel() {
+    let colors = [[1, 2, 3, 255], [250, 128, 7, 255], [9, 99, 199, 3], [77, 66, 55, 128], [0, 0, 0, 0], [255, 255, 255, 254]];
+    let shown = fit(&picture(3, 2, &colors), 48);
+    assert_eq!((shown.width, shown.height), (48, 32));
+    for y in 0..32 {
+        for x in 0..48 {
+            assert_eq!(pixel(&shown, x, y), colors[(y / 16 * 3 + x / 16) as usize], "{x},{y}");
+        }
+    }
+}
+
+#[test]
+fn uneven_steps_up_blend_only_the_pixels_on_an_edge() {
+    let shown = fit(&picture(2, 1, &[[0, 0, 0, 255], [200, 100, 50, 255]]), 5);
+    assert_eq!((shown.width, shown.height), (5, 3));
+    for y in 0..3 {
+        let row: Vec<u8> = (0..5).map(|x| pixel(&shown, x, y)[0]).collect();
+        assert_eq!(row, [0, 0, 100, 200, 200]);
+    }
+}
+
+#[test]
+fn clear_pixels_do_not_tint_their_neighbours() {
+    let shown = fit(&picture(2, 1, &[[0, 255, 0, 0], [200, 100, 50, 255]]), 1);
+    assert_eq!(pixel(&shown, 0, 0), [200, 100, 50, 128]);
+}
+
+#[test]
+fn scaling_down_averages_and_thin_images_keep_a_pixel() {
+    let shown = fit(&picture(2, 2, &[[0, 0, 0, 255], [100, 0, 0, 255], [100, 0, 0, 255], [200, 0, 0, 255]]), 1);
+    assert_eq!(pixel(&shown, 0, 0), [100, 0, 0, 255]);
+    let thin = fit(&picture(1, 1000, &[[5, 6, 7, 255]; 1000]), 96);
+    assert_eq!((thin.width, thin.height), (1, 96));
+    assert_eq!(pixel(&thin, 0, 95), [5, 6, 7, 255]);
+}
+
+#[test]
+fn cropping_keeps_only_the_given_area() {
+    let whole = Pixels { width: 4, height: 3, rgba: (0..12).flat_map(|at| [at, 0, 0, 255]).collect() };
+    let part = whole.crop([1, 1, 2, 2]);
+    assert_eq!((part.width, part.height), (2, 2));
+    assert_eq!(part.rgba, [5, 6, 9, 10].iter().flat_map(|at| [*at, 0, 0, 255]).collect::<Vec<u8>>());
 }

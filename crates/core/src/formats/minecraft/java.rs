@@ -175,6 +175,46 @@ fn flipbook(size: Vec2, frame: Vec2, animation: &Value) -> Vec<Value> {
     frames.into_iter().map(|(index, time)| json!([(index % columns) as f32 * step.x, (index / columns) as f32 * step.y, time as f32 / TICKS_PER_SECOND])).collect()
 }
 
+pub struct Strip {
+    pub frames: Vec<(u64, u64)>,
+    pub interpolate: bool,
+    columns: u64,
+    size: [u32; 2],
+}
+
+impl Strip {
+    pub fn area(&self, index: u64) -> [u32; 4] {
+        let [width, height] = self.size;
+        [(index % self.columns) as u32 * width, (index / self.columns) as u32 * height, width, height]
+    }
+
+    pub fn first(&self) -> [u32; 4] {
+        self.area(self.frames[0].0)
+    }
+
+    pub fn seconds(&self, at: usize) -> f32 {
+        self.frames[at].1 as f32 / TICKS_PER_SECOND
+    }
+
+    pub fn ticks(&self) -> u64 {
+        self.frames.iter().map(|(_, ticks)| ticks).sum()
+    }
+}
+
+pub fn strip(width: u32, height: u32, meta: &[u8]) -> Option<Strip> {
+    let meta: Value = serde_json::from_str(&text(meta)).ok()?;
+    let animation = meta.get("animation").filter(|animation| animation.is_object())?;
+    let size = Vec2::new(width as f32, height as f32);
+    let frame = frame_size(size, animation);
+    if frame == size || size % frame != Vec2::ZERO {
+        return None;
+    }
+    let (columns, frames) = frame_list(size, frame, animation);
+    let frames = if frames.len() > 1 { frames } else { vec![(0, 1)] };
+    let interpolate = animation.get("interpolate").and_then(Value::as_bool).unwrap_or(false);
+    Some(Strip { frames, interpolate, columns, size: [frame.x as u32, frame.y as u32] })
+}
+
 fn sprite_path(id: &str) -> String {
     let (namespace, path) = split(id);
     format!("assets/{namespace}/textures/{path}.png")
@@ -1257,6 +1297,28 @@ mod tests {
         let animation = json!({ "width": 16, "height": 16 });
         assert_eq!(frame_size(Vec2::new(32.0, 32.0), &animation), Vec2::splat(16.0));
         assert_eq!(frames(Vec2::new(32.0, 32.0), animation), [[0.0, 0.0, 0.05], [0.5, 0.0, 0.05], [0.0, 0.5, 0.05], [0.5, 0.5, 0.05]]);
+    }
+
+    #[test]
+    fn the_first_frame_follows_the_animation() {
+        let first = |width: u32, height: u32, meta: Value| strip(width, height, meta.to_string().as_bytes()).map(|strip| strip.first());
+        assert_eq!(first(16, 64, json!({ "animation": {} })), Some([0, 0, 16, 16]));
+        assert_eq!(first(16, 64, json!({ "animation": { "frames": [{ "index": 2, "time": 4 }, 0] } })), Some([0, 32, 16, 16]));
+        assert_eq!(first(16, 64, json!({ "animation": { "frames": [9, 3, 1] } })), Some([0, 48, 16, 16]));
+        assert_eq!(first(16, 64, json!({ "animation": { "frames": [3] } })), Some([0, 0, 16, 16]));
+        assert_eq!(first(64, 32, json!({ "animation": { "width": 16, "height": 16, "frames": [5, 0] } })), Some([16, 16, 16, 16]));
+        assert_eq!(first(16, 64, json!({ "animation": { "height": 32 } })), Some([0, 0, 16, 32]));
+    }
+
+    #[test]
+    fn textures_that_do_not_split_into_frames_are_not_strips() {
+        let found = |width: u32, height: u32, meta: &str| strip(width, height, meta.as_bytes()).is_some();
+        assert!(!found(16, 16, r#"{ "animation": {} }"#));
+        assert!(!found(16, 40, r#"{ "animation": {} }"#));
+        assert!(!found(16, 64, r#"{ "animation": { "height": 128 } }"#));
+        assert!(!found(16, 64, r#"{ "texture": { "blur": true } }"#));
+        assert!(!found(16, 64, r#"{ "animation": 3 }"#));
+        assert!(!found(16, 64, "not json"));
     }
 
     #[test]

@@ -6,13 +6,14 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use viewer::{Source, Viewer};
-use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_NOTIMPL, E_POINTER, E_UNEXPECTED, HANDLE, HWND, LPARAM, RECT, S_FALSE, WAIT_EVENT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{COLORREF, CloseHandle, E_FAIL, E_NOTIMPL, E_POINTER, E_UNEXPECTED, HANDLE, HWND, LPARAM, RECT, S_FALSE, WAIT_EVENT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Graphics::Gdi::LOGFONTW;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, IStream};
 use windows::Win32::System::Ole::{IObjectWithSite, IObjectWithSite_Impl, IOleWindow, IOleWindow_Impl};
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::Shell::PropertiesSystem::{IInitializeWithFile, IInitializeWithFile_Impl, IInitializeWithStream, IInitializeWithStream_Impl};
-use windows::Win32::UI::Shell::{IPreviewHandler, IPreviewHandler_Impl, IPreviewHandlerFrame};
+use windows::Win32::UI::Shell::{IPreviewHandler, IPreviewHandler_Impl, IPreviewHandlerFrame, IPreviewHandlerVisuals, IPreviewHandlerVisuals_Impl};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GUITHREADINFO, GetGUIThreadInfo, GetMessageW, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_QS_SENDMESSAGE, PeekMessageW, PostThreadMessageW, QS_SENDMESSAGE, SW_HIDE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetParent, SetWindowPos, ShowWindowAsync, TranslateMessage, WM_APP, WM_QUIT,
 };
@@ -35,17 +36,18 @@ struct Pane {
     site: RefCell<Option<IUnknown>>,
     parent: Cell<HWND>,
     area: Cell<RECT>,
+    backdrop: Cell<Option<COLORREF>>,
     stage: Cell<Option<Stage>>,
     thread: RefCell<Option<JoinHandle<()>>>,
 }
 
-fn stage(parent: HWND, area: RECT, source: Source) -> anyhow::Result<(Stage, JoinHandle<()>)> {
+fn stage(parent: HWND, area: RECT, source: Source, backdrop: Option<COLORREF>) -> anyhow::Result<(Stage, JoinHandle<()>)> {
     let ready = unsafe { CreateEventW(None, true, false, None)? };
     let (sender, receiver) = channel();
     let (parent, signal) = (parent.0 as usize, ready.0 as usize);
     let thread = std::thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let made = Viewer::embed(HWND(parent as *mut c_void), area, source);
+        let made = Viewer::embed(HWND(parent as *mut c_void), area, source, backdrop);
         let window = made.as_ref().ok().copied();
         let _ = sender.send(made.map(|window| (window.0 as usize, unsafe { GetCurrentThreadId() })));
         let _ = unsafe { SetEvent(HANDLE(signal as *mut c_void)) };
@@ -86,13 +88,13 @@ fn wait_for_ended_previews() {
     ENDING.lock().unwrap_or_else(PoisonError::into_inner).extend(ending.into_iter().filter(|thread| !thread.is_finished()));
 }
 
-#[implement(IInitializeWithStream, IPreviewHandler, IObjectWithSite, IOleWindow)]
+#[implement(IInitializeWithStream, IPreviewHandler, IPreviewHandlerVisuals, IObjectWithSite, IOleWindow)]
 pub struct StreamPreview {
     pane: Pane,
     _using: Using,
 }
 
-#[implement(IInitializeWithFile, IPreviewHandler, IObjectWithSite, IOleWindow)]
+#[implement(IInitializeWithFile, IPreviewHandler, IPreviewHandlerVisuals, IObjectWithSite, IOleWindow)]
 pub struct FilePreview {
     pane: Pane,
     _using: Using,
@@ -126,11 +128,16 @@ impl Pane {
         self.place(area)
     }
 
+    fn set_backdrop(&self, color: COLORREF) -> Result<()> {
+        self.backdrop.set(Some(color));
+        self.stage.get().map_or(Ok(()), |stage| Viewer::set_backdrop(stage.window, color))
+    }
+
     fn show(&self) -> Result<()> {
         self.close();
         let source = self.source.borrow().clone().ok_or(E_UNEXPECTED)?;
         wait_for_ended_previews();
-        let (stage, thread) = stage(self.parent.get(), self.area.get(), source).map_err(failed)?;
+        let (stage, thread) = stage(self.parent.get(), self.area.get(), source, self.backdrop.get()).map_err(failed)?;
         self.stage.set(Some(stage));
         self.thread.replace(Some(thread));
         Ok(())
@@ -224,6 +231,20 @@ macro_rules! preview {
 
             fn TranslateAccelerator(&self, message: *const MSG) -> Result<()> {
                 self.pane.pass_key(message)
+            }
+        }
+
+        impl IPreviewHandlerVisuals_Impl for $name {
+            fn SetBackgroundColor(&self, color: COLORREF) -> Result<()> {
+                self.pane.set_backdrop(color)
+            }
+
+            fn SetFont(&self, _font: *const LOGFONTW) -> Result<()> {
+                Ok(())
+            }
+
+            fn SetTextColor(&self, _color: COLORREF) -> Result<()> {
+                Ok(())
             }
         }
 

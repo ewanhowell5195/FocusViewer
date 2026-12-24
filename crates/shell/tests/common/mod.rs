@@ -186,7 +186,27 @@ impl Thumb {
     }
 }
 
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub alpha: WTS_ALPHATYPE,
+}
+
+impl Picture {
+    pub fn at(&self, x: u32, y: u32) -> [u8; 4] {
+        let at = ((y * self.width + x) * 4) as usize;
+        self.pixels[at..at + 4].try_into().unwrap()
+    }
+}
+
 pub fn thumbnail(object: &IUnknown, size: u32) -> Result<Thumb> {
+    let Picture { width, height, pixels, alpha } = picture(object, size)?;
+    ensure!(width == height, "the bitmap is not square: {width}x{height}");
+    Ok(Thumb { size: width, pixels, alpha })
+}
+
+pub fn picture(object: &IUnknown, size: u32) -> Result<Picture> {
     let provider: IThumbnailProvider = object.cast()?;
     let (mut bitmap, mut alpha) = (HBITMAP::default(), WTS_ALPHATYPE::default());
     unsafe { provider.GetThumbnail(size, &mut bitmap, &mut alpha)? };
@@ -196,11 +216,11 @@ pub fn thumbnail(object: &IUnknown, size: u32) -> Result<Thumb> {
     let result = (|| {
         ensure!(read as usize == size_of::<DIBSECTION>(), "the bitmap is not a DIB section");
         let header = info.dsBmih;
-        ensure!(header.biWidth > 0 && header.biWidth == header.biHeight.abs(), "the bitmap is not square: {}x{}", header.biWidth, header.biHeight);
+        ensure!(header.biWidth > 0 && header.biHeight != 0, "the bitmap is empty: {}x{}", header.biWidth, header.biHeight);
         ensure!(info.dsBm.bmBitsPixel == 32, "the bitmap has {} bits a pixel", info.dsBm.bmBitsPixel);
-        let side = header.biWidth as u32;
-        let pixels = unsafe { std::slice::from_raw_parts(info.dsBm.bmBits as *const u8, (side * side * 4) as usize) }.to_vec();
-        Ok(Thumb { size: side, pixels, alpha })
+        let (width, height) = (header.biWidth as u32, header.biHeight.unsigned_abs());
+        let pixels = unsafe { std::slice::from_raw_parts(info.dsBm.bmBits as *const u8, (width * height * 4) as usize) }.to_vec();
+        Ok(Picture { width, height, pixels, alpha })
     })();
     unsafe {
         let _ = DeleteObject(bitmap.into());

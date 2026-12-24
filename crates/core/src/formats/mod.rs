@@ -12,6 +12,9 @@ mod three_mf;
 mod usd;
 mod vox;
 
+pub(crate) use builder::linear_color;
+pub use minecraft::java::{Strip, strip};
+
 use crate::gltf::File;
 use anyhow::{Context, Result, bail};
 use glam::Vec3;

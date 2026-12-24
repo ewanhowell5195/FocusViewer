@@ -4,7 +4,7 @@ use std::path::Path;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::core::PCSTR;
 
-const SHADERS: [(&str, &str); 17] = [
+const SHADERS: [(&str, &str); 18] = [
     ("vs_model", "vs_5_0"),
     ("vs_model_skinned", "vs_5_0"),
     ("vs_shadow", "vs_5_0"),
@@ -20,6 +20,7 @@ const SHADERS: [(&str, &str); 17] = [
     ("ps_bands", "ps_5_0"),
     ("ps_blur", "ps_5_0"),
     ("ps_copy", "ps_5_0"),
+    ("ps_picture", "ps_5_0"),
     ("ps_present", "ps_5_0"),
     ("ps_raw", "ps_5_0"),
 ];

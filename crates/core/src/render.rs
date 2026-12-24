@@ -1,7 +1,9 @@
 use crate::camera::{Camera, View};
 use crate::gltf::GuiLight;
+use crate::formats::linear_color;
 use crate::gpu::{Gpu, bytes_of, made};
 use crate::image::Pixels;
+use crate::picture::Shot;
 use crate::scene::{Alpha, Batch, Material, Morph, Motion, SLOTS, Sampling, Scene, SkinVertex, TICKS_PER_SECOND, Topology, Vertex, Wrap};
 use anyhow::{Context, Result};
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -161,6 +163,13 @@ pub struct Background {
     pub outer: [f32; 3],
 }
 
+impl Background {
+    pub fn flat(color: [u8; 3]) -> Self {
+        let color = linear_color(color.map(|channel| channel as f32 / 255.0));
+        Self { inner: color, outer: color }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Wire {
     Through,
@@ -316,6 +325,7 @@ pub struct Renderer {
     ps_bands: ID3D11PixelShader,
     ps_blur: ID3D11PixelShader,
     ps_copy: ID3D11PixelShader,
+    ps_picture: ID3D11PixelShader,
     ps_present: ID3D11PixelShader,
     ps_raw: ID3D11PixelShader,
     layout: ID3D11InputLayout,
@@ -337,6 +347,7 @@ pub struct Renderer {
     object: ID3D11Buffer,
     shadow: ID3D11Buffer,
     screen: ID3D11Buffer,
+    painting: ID3D11Buffer,
     ground: ID3D11Buffer,
     lights: [LightRow; studio::LIGHTS],
     environment: ID3D11ShaderResourceView,
@@ -412,6 +423,35 @@ fn direction_rows(count: usize, center: Vec3, radius: f32) -> Vec<LightRow> {
             view_row(Vec3::new(around.x, up, around.y), spread, center, radius)
         })
         .collect()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PaintingRow {
+    place: [f32; 4],
+    from: [u32; 4],
+    to: [u32; 4],
+    blend: f32,
+    pad: [f32; 3],
+}
+
+pub struct Canvas {
+    texture: ID3D11Texture2D,
+    view: ID3D11ShaderResourceView,
+}
+
+impl Canvas {
+    pub fn new(gpu: &Gpu, pixels: &Pixels) -> Result<Self> {
+        let texture = gpu.target(pixels.width, pixels.height, DXGI_FORMAT_R8G8B8A8_UNORM, 1, D3D11_BIND_SHADER_RESOURCE)?;
+        let view = gpu.view(&texture.cast()?, None)?;
+        let canvas = Self { texture, view };
+        canvas.replace(gpu, pixels);
+        Ok(canvas)
+    }
+
+    pub fn replace(&self, gpu: &Gpu, pixels: &Pixels) {
+        unsafe { gpu.context.UpdateSubresource(&self.texture, 0, None, pixels.rgba.as_ptr() as *const c_void, pixels.width * 4, 0) };
+    }
 }
 
 fn upload_texture(gpu: &Gpu, pixels: &Pixels, srgb: bool) -> Result<(ID3D11Texture2D, ID3D11Texture2D, ID3D11ShaderResourceView)> {
@@ -781,7 +821,7 @@ fn material_row(material: &Material) -> MaterialRow {
     }
 }
 
-fn tick_blend(elapsed: f32, seconds: f32) -> f32 {
+pub(crate) fn tick_blend(elapsed: f32, seconds: f32) -> f32 {
     let ticks = (seconds * TICKS_PER_SECOND).round().max(1.0);
     (elapsed * TICKS_PER_SECOND + 1e-3).floor().clamp(0.0, ticks - 1.0) / ticks
 }
@@ -872,6 +912,7 @@ impl Renderer {
             ps_bands: pixel(shader!("ps_bands"))?,
             ps_blur: pixel(shader!("ps_blur"))?,
             ps_copy: pixel(shader!("ps_copy"))?,
+            ps_picture: pixel(shader!("ps_picture"))?,
             ps_present: pixel(shader!("ps_present"))?,
             ps_raw: pixel(shader!("ps_raw"))?,
             layout: layout(&elements[..6], shader!("vs_model"))?,
@@ -893,6 +934,7 @@ impl Renderer {
             object: constants(size_of::<Object>())?,
             shadow: constants(64)?,
             screen: constants(48)?,
+            painting: constants(size_of::<PaintingRow>())?,
             ground: constants(size_of::<GroundRow>())?,
             lights: light_rows(),
             environment: Self::load_environment(&gpu)?,
@@ -1272,6 +1314,21 @@ impl Renderer {
         Ok(())
     }
 
+    pub fn draw_picture(&mut self, canvas: &Canvas, shot: &Shot, place: [f32; 4], size: (u32, u32)) -> Result<()> {
+        self.blank(size)?;
+        let targets = self.targets.as_ref().context("no render targets")?;
+        self.gpu.write(&self.painting, &[PaintingRow { place, from: shot.from, to: shot.to, blend: shot.blend, pad: [0.0; 3] }])?;
+        unsafe {
+            let context = &self.gpu.context;
+            context.OMSetRenderTargets(Some(&[Some(targets.total_view.clone())]), None);
+            context.OMSetBlendState(None, None, u32::MAX);
+            context.PSSetConstantBuffers(6, Some(&[Some(self.painting.clone())]));
+        }
+        self.set_viewport(size.0, size.1);
+        self.draw_screen(&self.ps_picture, &canvas.view);
+        Ok(())
+    }
+
     pub fn blank(&mut self, size: (u32, u32)) -> Result<()> {
         self.ensure_targets(size)?;
         let targets = self.targets.as_ref().context("no render targets")?;
@@ -1493,7 +1550,7 @@ mod tests {
 
     #[test]
     fn every_shader_is_compiled() {
-        let blobs: [&[u8]; 17] = [
+        let blobs: [&[u8]; 18] = [
             shader!("vs_model"),
             shader!("vs_model_skinned"),
             shader!("vs_shadow"),
@@ -1509,6 +1566,7 @@ mod tests {
             shader!("ps_bands"),
             shader!("ps_blur"),
             shader!("ps_copy"),
+            shader!("ps_picture"),
             shader!("ps_present"),
             shader!("ps_raw"),
         ];

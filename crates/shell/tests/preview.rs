@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use viewer::handlers::{FILE_PREVIEW, STREAM_PREVIEW};
-use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, E_POINTER, E_UNEXPECTED, HWND, LPARAM, POINT, RECT, S_FALSE, S_OK, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Foundation::{COLORREF, E_FAIL, E_NOTIMPL, E_POINTER, E_UNEXPECTED, HWND, LPARAM, POINT, RECT, S_FALSE, S_OK, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetPixel, ReleaseDC, ScreenToClient, SelectObject};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Ole::{IObjectWithSite, IOleWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
 use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithStream;
-use windows::Win32::UI::Shell::{IPreviewHandler, IPreviewHandlerFrame, IPreviewHandlerFrame_Impl, PREVIEWHANDLERFRAMEINFO};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetClientRect, GetParent, GetWindowRect, MSG, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_KEYDOWN, WM_NULL};
+use windows::Win32::UI::Shell::{IPreviewHandler, IPreviewHandlerFrame, IPreviewHandlerFrame_Impl, IPreviewHandlerVisuals, PREVIEWHANDLERFRAMEINFO};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetClientRect, GetParent, GetWindowRect, MSG, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SendMessageTimeoutW, ShowWindow, WM_KEYDOWN, WM_NULL};
 use windows::core::{IUnknown, Interface, implement};
 
 const QUICK: Duration = Duration::from_secs(1);
@@ -37,6 +38,23 @@ fn size_of_window(window: HWND) -> (i32, i32) {
     let mut client = RECT::default();
     unsafe { GetClientRect(window, &mut client) }.unwrap();
     (client.right - client.left, client.bottom - client.top)
+}
+
+fn corner(window: HWND) -> COLORREF {
+    unsafe {
+        let (width, height) = size_of_window(window);
+        let screen = GetDC(None);
+        let memory = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, width, height);
+        let before = SelectObject(memory, bitmap.into());
+        let _ = PrintWindow(window, memory, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT));
+        let color = GetPixel(memory, 2, 2);
+        SelectObject(memory, before);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+        color
+    }
 }
 
 fn place_in(window: HWND, host: HWND) -> (i32, i32) {
@@ -184,6 +202,38 @@ fn file_preview_lifecycle() {
 #[test]
 fn file_preview_of_a_pack_model() {
     lifecycle(FILE_PREVIEW, model("pack/assets/minecraft/blockstates/lamp.json"));
+}
+
+#[test]
+fn file_preview_of_an_animated_texture() {
+    let path = scratch("preview lava.png");
+    std::fs::write(&path, focusviewer::image::encode_png(&[[0, 0, 255, 255], [0, 255, 0, 255]].concat(), 1, 2, false).unwrap()).unwrap();
+    std::fs::write(scratch("preview lava.png.mcmeta"), r#"{ "animation": { "interpolate": true, "frametime": 10 } }"#).unwrap();
+    lifecycle(FILE_PREVIEW, path);
+}
+
+#[test]
+fn an_image_preview_takes_the_colour_explorer_gives_it() {
+    let path = scratch("preview backdrop.png");
+    std::fs::write(&path, focusviewer::image::encode_png(&[0, 0, 255, 255], 1, 1, false).unwrap()).unwrap();
+    within(WHOLE, "colouring an image preview", move || {
+        let host = host_window(400, 300);
+        let _ = unsafe { ShowWindow(host, SW_SHOWNOACTIVATE) };
+        let preview = handler(FILE_PREVIEW, &path);
+        let visuals: IPreviewHandlerVisuals = preview.cast().unwrap();
+        unsafe { preview.SetWindow(host, &area(0, 0, 300, 200)) }.unwrap();
+        unsafe { visuals.SetBackgroundColor(COLORREF(0xf4f2f0)) }.unwrap();
+        unsafe { preview.DoPreview() }.unwrap();
+        let view = only_view(host);
+        let plain = [COLORREF(0x191919), COLORREF(0xf4f2f0)];
+        pump_until(SETTLE, "the preview taking the colour", || plain.contains(&corner(view)));
+        unsafe { visuals.SetBackgroundColor(COLORREF(0x242220)) }.unwrap();
+        let plain = [COLORREF(0x242220), COLORREF(0xffffff)];
+        pump_until(SETTLE, "the preview changing colour", || plain.contains(&corner(view)));
+        unsafe { preview.Unload() }.unwrap();
+        pump_until(SETTLE, "the preview closing", || views(host).is_empty());
+        unsafe { DestroyWindow(host).unwrap() };
+    });
 }
 
 fn repeated(kind: u64, path: PathBuf) {
