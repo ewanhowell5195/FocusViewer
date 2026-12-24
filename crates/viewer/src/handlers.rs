@@ -14,6 +14,7 @@ pub const STREAM_PREVIEW: u64 = 0xdd3bec26_f34b_4f69;
 pub const FILE_PREVIEW: u64 = 0x3b9cfffb_1dde_48ed;
 pub const IMAGE_THUMBNAIL: u64 = 0x7e14d0a9_52c6_4b3f;
 pub const TEXTURE_THUMBNAIL: u64 = 0xc58a3e17_90bd_4d26;
+pub const APP_THUMBNAIL: u64 = 0x41d7b2c8_6e05_4f93;
 
 // Windows keeps using a library it has loaded for a class, so every build needs classes of its own.
 pub fn class_id(handler: u64, build: u64) -> GUID {
@@ -28,7 +29,7 @@ pub fn handler_of(class: &GUID) -> u64 {
 mod tests {
     use super::*;
 
-    const HANDLERS: [u64; 6] = [STREAM_THUMBNAIL, FILE_THUMBNAIL, STREAM_PREVIEW, FILE_PREVIEW, IMAGE_THUMBNAIL, TEXTURE_THUMBNAIL];
+    const HANDLERS: [u64; 7] = [STREAM_THUMBNAIL, FILE_THUMBNAIL, STREAM_PREVIEW, FILE_PREVIEW, IMAGE_THUMBNAIL, TEXTURE_THUMBNAIL, APP_THUMBNAIL];
 
     #[test]
     fn handler_kinds_are_distinct() {

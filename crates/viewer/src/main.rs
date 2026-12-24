@@ -9,6 +9,7 @@ use viewer::package;
 use viewer::setup::{self, Offer, Outcome, SETUP};
 use viewer::thumbnails::{SERVE, serve};
 use viewer::update::UPDATE;
+use viewer::watcher::{self, WATCH};
 use ui::message::Message;
 use ui::setup::{Applied, Done, FAILED as SETUP_FAILED};
 use viewer::{Source, Viewer, system};
@@ -240,6 +241,7 @@ fn is_outside(program: Option<PathBuf>, folder: Option<PathBuf>) -> bool {
 #[derive(Debug, PartialEq)]
 enum Action {
     Serve,
+    Watch,
     Install,
     Update,
     Setup,
@@ -251,6 +253,7 @@ enum Action {
 fn route(args: &[OsString], outside_install_folder: impl FnOnce() -> bool) -> Action {
     match args.first().and_then(|arg| arg.to_str()) {
         Some(SERVE) => Action::Serve,
+        Some(WATCH) => Action::Watch,
         Some("--install") => Action::Install,
         Some(UPDATE) => Action::Update,
         Some(SETUP) => Action::Setup,
@@ -281,6 +284,7 @@ fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match route(&args, outside_install_folder) {
         Action::Serve => exit_on_error(serve()),
+        Action::Watch => exit_on_error(watcher::run()),
         Action::Install => finish_setup(false),
         Action::Update => exit_on_error(set_up(false)),
         Action::Setup => finish_setup(true),
@@ -304,6 +308,7 @@ mod tests {
     use super::*;
     use std::os::windows::ffi::OsStringExt;
     use viewer::handlers::{LIBRARY, MENU_LIBRARY, PROGRAM};
+    use viewer::install::Shared;
     use viewer::system::wide;
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteTreeW, RegSetKeyValueW};
 
@@ -341,6 +346,7 @@ mod tests {
     fn arguments_pick_the_action() {
         assert_eq!(route(&args(&["--thumbnails"]), never), Action::Serve);
         assert_eq!(route(&args(&[SERVE]), never), Action::Serve);
+        assert_eq!(route(&args(&["--watch"]), never), Action::Watch);
         assert_eq!(route(&args(&["--install"]), never), Action::Install);
         assert_eq!(route(&args(&["--update"]), never), Action::Update);
         assert_eq!(route(&args(&["--setup"]), never), Action::Setup);
@@ -403,7 +409,7 @@ mod tests {
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                 std::fs::write(file, name).unwrap();
             }
-            let place = Place { software: format!("Software\\FocusViewerTestMain{name}{}", std::process::id()), low_software: format!("Software\\AppDataLow\\Software\\FocusViewerTestMain{name}{}", std::process::id()), folder: base.join("to"), start_menu: base.join("start menu"), menu: false };
+            let place = Place { software: format!("Software\\FocusViewerTestMain{name}{}", std::process::id()), low_software: format!("Software\\AppDataLow\\Software\\FocusViewerTestMain{name}{}", std::process::id()), folder: base.join("to"), start_menu: base.join("start menu"), menu: false, watch: false, shared: Shared::User(format!("Software\\FocusViewerTestMain{name}{}\\Shared", std::process::id())) };
             Self { base, from, place }
         }
     }

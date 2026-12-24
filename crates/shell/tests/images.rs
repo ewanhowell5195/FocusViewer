@@ -4,7 +4,7 @@ use common::*;
 use focusviewer::image::{IMAGES, decode, encode_png, fit};
 use std::time::Duration;
 use std::path::PathBuf;
-use viewer::handlers::{IMAGE_THUMBNAIL, TEXTURE_THUMBNAIL};
+use viewer::handlers::{APP_THUMBNAIL, IMAGE_THUMBNAIL, TEXTURE_THUMBNAIL};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithStream;
 use windows::Win32::UI::Shell::WTSAT_ARGB;
@@ -160,4 +160,22 @@ fn broken_images_fail() {
     for (why, bytes) in [("empty", Vec::new()), ("text", b"this is not an image at all".to_vec()), ("a model", read_model("still.glb")), ("a png header", whole[..20].to_vec())] {
         assert!(draw(bytes, 96).is_err(), "{why}: a thumbnail came back");
     }
+}
+
+fn draw_for_app(path: PathBuf, size: u32) -> anyhow::Result<Picture> {
+    within(LIMIT, "a thumbnail for an app", move || picture(&with_file(APP_THUMBNAIL, &path)?, size))
+}
+
+#[test]
+fn types_that_are_not_ticked_are_drawn_by_windows() {
+    let drawn = draw_for_app(texture("passed on.tif", &png(40, 20, quarters), None), 96).unwrap();
+    assert_eq!((drawn.width, drawn.height), (40, 20), "FocusViewer drew a type that is not ticked");
+    let font = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("Fonts").join("arial.ttf");
+    let drawn = draw_for_app(font, 96).unwrap();
+    assert!(drawn.width.max(drawn.height) > 16, "the font came out {} by {}", drawn.width, drawn.height);
+}
+
+#[test]
+fn types_that_nothing_draws_fail() {
+    assert!(draw_for_app(texture("nothing.focusviewer-unknown", b"nothing", None), 96).is_err());
 }

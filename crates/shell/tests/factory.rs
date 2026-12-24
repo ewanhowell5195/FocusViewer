@@ -2,7 +2,7 @@ mod common;
 
 use common::*;
 use std::ffi::c_void;
-use viewer::handlers::{FILE_PREVIEW, FILE_THUMBNAIL, IMAGE_THUMBNAIL, MENU, STREAM_PREVIEW, STREAM_THUMBNAIL, TEXTURE_THUMBNAIL, class_id, handler_of};
+use viewer::handlers::{APP_THUMBNAIL, FILE_PREVIEW, FILE_THUMBNAIL, IMAGE_THUMBNAIL, MENU, STREAM_PREVIEW, STREAM_THUMBNAIL, TEXTURE_THUMBNAIL, class_id, handler_of};
 use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_NOINTERFACE, E_POINTER, S_OK};
 use windows::Win32::System::Com::IClassFactory;
 use windows::Win32::System::Ole::{IObjectWithSite, IOleWindow};
@@ -10,7 +10,7 @@ use windows::Win32::UI::Shell::PropertiesSystem::{IInitializeWithFile, IInitiali
 use windows::Win32::UI::Shell::{IPreviewHandler, IThumbnailProvider};
 use windows::core::{GUID, IUnknown, Interface};
 
-const HANDLERS: [u64; 6] = [STREAM_THUMBNAIL, FILE_THUMBNAIL, STREAM_PREVIEW, FILE_PREVIEW, IMAGE_THUMBNAIL, TEXTURE_THUMBNAIL];
+const HANDLERS: [u64; 7] = [STREAM_THUMBNAIL, FILE_THUMBNAIL, STREAM_PREVIEW, FILE_PREVIEW, IMAGE_THUMBNAIL, TEXTURE_THUMBNAIL, APP_THUMBNAIL];
 
 fn ask(class: &GUID, iid: &GUID) -> (windows::core::HRESULT, *mut c_void) {
     let mut object = 0x1234 as *mut c_void;
@@ -90,13 +90,14 @@ fn has<T: Interface>(object: &IUnknown) -> bool {
 
 #[test]
 fn each_class_makes_the_right_object() {
-    let cases: [(u64, [bool; 6]); 6] = [
+    let cases: [(u64, [bool; 6]); 7] = [
         (STREAM_THUMBNAIL, [true, false, true, false, false, false]),
         (FILE_THUMBNAIL, [false, true, true, false, false, false]),
         (STREAM_PREVIEW, [true, false, false, true, true, true]),
         (FILE_PREVIEW, [false, true, false, true, true, true]),
         (IMAGE_THUMBNAIL, [true, false, true, false, false, false]),
         (TEXTURE_THUMBNAIL, [false, true, true, false, false, false]),
+        (APP_THUMBNAIL, [false, true, true, false, false, false]),
     ];
     for (handler, expected) in cases {
         let object = create(handler).unwrap();

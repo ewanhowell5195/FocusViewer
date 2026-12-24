@@ -1,29 +1,37 @@
+use crate::claim::{self, Attempts};
 use crate::handlers::*;
 use crate::package;
 use crate::shortcut;
 use crate::system::wide;
+use crate::watcher;
 use anyhow::{Context, Result, ensure};
 use focusviewer::formats::{FORMATS, Format};
 use focusviewer::image::IMAGES;
+use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, WIN32_ERROR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 
-const THUMBNAIL_SLOT: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
-const PREVIEW_SLOT: &str = "{8895B1C6-B41F-4C1C-A562-0D564250836F}";
+pub(crate) const THUMBNAIL_SLOT: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
+pub(crate) const PREVIEW_SLOT: &str = "{8895B1C6-B41F-4C1C-A562-0D564250836F}";
 const PREVIEW_HOST: &str = "{6D2B5079-2F0B-48DD-AB7F-97CEC514D30B}";
 const PROGID: &str = "FocusViewer.Model";
 const NAME: &str = "FocusViewer";
 const START_MENU: &str = "start menu";
 const EDITED: [&str; 5] = ["mtl", "bbmodel", "json", "jem", "jpm"];
-const HANDLERS: [(u64, &str); 6] = [(STREAM_THUMBNAIL, "thumbnails"), (FILE_THUMBNAIL, "thumbnails for models with other files"), (STREAM_PREVIEW, "preview"), (FILE_PREVIEW, "preview for images and models with other files"), (IMAGE_THUMBNAIL, "thumbnails for images"), (TEXTURE_THUMBNAIL, "thumbnails for textures")];
+const HANDLERS: [(u64, &str); 7] = [(STREAM_THUMBNAIL, "thumbnails"), (FILE_THUMBNAIL, "thumbnails for models with other files"), (STREAM_PREVIEW, "preview"), (FILE_PREVIEW, "preview for images and models with other files"), (IMAGE_THUMBNAIL, "thumbnails for images"), (TEXTURE_THUMBNAIL, "thumbnails for textures"), (APP_THUMBNAIL, "thumbnails for the files an app opens")];
+
+pub enum Shared {
+    WholePc,
+    User(String),
+}
 
 pub struct Place {
     pub software: String,
@@ -31,6 +39,8 @@ pub struct Place {
     pub folder: PathBuf,
     pub start_menu: PathBuf,
     pub menu: bool,
+    pub watch: bool,
+    pub shared: Shared,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -52,10 +62,10 @@ pub struct Installed {
 impl Place {
     pub fn standard() -> Result<Self> {
         let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
-        Ok(Self { software: "Software".into(), low_software: r"Software\AppDataLow\Software".into(), folder: Path::new(&local).join("Programs").join(NAME), start_menu: shortcut::start_menu()?, menu: true })
+        Ok(Self { software: "Software".into(), low_software: r"Software\AppDataLow\Software".into(), folder: Path::new(&local).join("Programs").join(NAME), start_menu: shortcut::start_menu()?, menu: true, watch: true, shared: Shared::WholePc })
     }
 
-    fn classes(&self, key: &str) -> String {
+    pub(crate) fn classes(&self, key: &str) -> String {
         format!("{}\\Classes\\{key}", self.software)
     }
 
@@ -63,7 +73,7 @@ impl Place {
         format!("{}\\Microsoft\\Windows\\CurrentVersion\\{key}", self.software)
     }
 
-    fn own(&self) -> String {
+    pub(crate) fn own(&self) -> String {
         format!("{}\\{NAME}", self.software)
     }
 
@@ -77,7 +87,7 @@ impl Place {
         [(THUMBNAIL_SLOT, thumbnail), (PREVIEW_SLOT, preview)].map(|(slot, handler)| (self.slot(format.extension, slot), handler))
     }
 
-    fn slot(&self, extension: &str, slot: &str) -> String {
+    pub(crate) fn slot(&self, extension: &str, slot: &str) -> String {
         self.classes(&format!(".{extension}\\ShellEx\\{slot}"))
     }
 
@@ -86,7 +96,7 @@ impl Place {
         models.chain(IMAGES.into_iter().flat_map(|extension| [(THUMBNAIL_SLOT, IMAGE_THUMBNAIL), (PREVIEW_SLOT, FILE_PREVIEW)].map(|(slot, handler)| (extension, self.slot(extension, slot), handler)))).collect()
     }
 
-    fn extension(&self, extension: &str) -> String {
+    pub(crate) fn extension(&self, extension: &str) -> String {
         self.classes(&format!(".{extension}"))
     }
 
@@ -98,7 +108,7 @@ impl Place {
         self.classes(&format!("SystemFileAssociations\\.{extension}\\shell\\{NAME}"))
     }
 
-    fn user_choice(&self, extension: &str) -> String {
+    pub(crate) fn user_choice(&self, extension: &str) -> String {
         self.windows(&format!("Explorer\\FileExts\\.{extension}\\UserChoice"))
     }
 
@@ -113,12 +123,83 @@ impl Place {
         }
     }
 
+    pub(crate) fn opening_app(&self, extension: &str) -> Result<Option<String>> {
+        let app = match self.chosen_app(extension)? {
+            Some(class) => Some(class),
+            None => self.class_text(&format!(".{extension}"))?,
+        };
+        Ok(app.filter(|class| !class.is_empty()))
+    }
+
+    fn shared(&self) -> (HKEY, &str) {
+        match &self.shared {
+            Shared::WholePc => (HKEY_LOCAL_MACHINE, r"Software\Classes"),
+            Shared::User(key) => (HKEY_CURRENT_USER, key),
+        }
+    }
+
+    pub(crate) fn shared_text(&self, key: &str) -> Result<Option<String>> {
+        let (root, classes) = self.shared();
+        read_text_in(root, &format!("{classes}\\{key}"), "")
+    }
+
+    pub(crate) fn class_text(&self, key: &str) -> Result<Option<String>> {
+        self.class_value(key, "")
+    }
+
+    pub(crate) fn class_value(&self, key: &str, name: &str) -> Result<Option<String>> {
+        if let Some(text) = read_text(&self.classes(key), name)? {
+            return Ok(Some(text));
+        }
+        let (root, classes) = self.shared();
+        read_text_in(root, &format!("{classes}\\{key}"), name)
+    }
+
+    pub(crate) fn ticked_handler(&self, extension: &str) -> Result<Option<u64>> {
+        let ticked = ticked(self)?.unwrap_or_default();
+        let Some(ticked) = ticked.split(',').find(|name| name.eq_ignore_ascii_case(extension)) else { return Ok(None) };
+        let key = self.slot(ticked, THUMBNAIL_SLOT);
+        let handler = self.slots().into_iter().find(|(_, slot, _)| *slot == key).map(|(.., handler)| handler);
+        let first_frames = first_frames(self)?;
+        Ok(handler.map(|handler| with_first_frames(ticked, handler, first_frames)))
+    }
+
+    fn user_choices(&self) -> String {
+        self.windows("Explorer\\FileExts")
+    }
+
+    pub(crate) fn known_extensions(&self) -> Result<BTreeSet<String>> {
+        let (root, classes) = self.shared();
+        let mut found = BTreeSet::new();
+        for (root, key) in [(root, classes), (HKEY_CURRENT_USER, &format!("{}\\Classes", self.software)), (HKEY_CURRENT_USER, &self.user_choices())] {
+            found.extend(subkeys(root, key)?.iter().filter_map(|name| Some(name.strip_prefix('.')?.to_ascii_lowercase())));
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn watched_keys(&self) -> [String; 2] {
+        [format!("{}\\Classes", self.software), self.user_choices()]
+    }
+
+    pub(crate) fn wanted(&self, choices: &Choices, build: u64) -> Vec<(&'static str, &'static str, String)> {
+        let ticked = self.slots().into_iter().filter(|(extension, ..)| choices.thumbnails.contains(extension));
+        let wanted = ticked.map(|(extension, key, handler)| {
+            let slot = if key.ends_with(THUMBNAIL_SLOT) { THUMBNAIL_SLOT } else { PREVIEW_SLOT };
+            (extension, slot, braced(&class_id(with_first_frames(extension, handler, choices.first_frames), build)))
+        });
+        wanted.collect()
+    }
+
     fn capabilities(&self) -> String {
         format!("{}\\Capabilities", self.own())
     }
 
     fn registered(&self) -> String {
         format!("{}\\RegisteredApplications", self.software)
+    }
+
+    fn sign_in(&self) -> String {
+        self.windows("Run")
     }
 
     pub fn shortcut(&self) -> PathBuf {
@@ -138,11 +219,11 @@ fn with_thumbnails() -> impl Iterator<Item = &'static str> {
     extensions().chain(IMAGES)
 }
 
-fn braced(id: &GUID) -> String {
+pub(crate) fn braced(id: &GUID) -> String {
     format!("{{{id:?}}}")
 }
 
-fn is_ours(class: &str) -> bool {
+pub(crate) fn is_ours(class: &str) -> bool {
     let start = "{00000000-0000-0000-".len();
     HANDLERS.iter().any(|(handler, _)| class.get(..start) == braced(&class_id(*handler, 0)).get(..start))
 }
@@ -156,7 +237,7 @@ fn write(key: &str, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) -> Result<()>
     checked(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(wide_key.as_ptr()), PCWSTR(wide_name.as_ptr()), kind.0, Some(data.as_ptr() as _), data.len() as u32) }, key)
 }
 
-fn write_text(key: &str, name: &str, text: &str) -> Result<()> {
+pub(crate) fn write_text(key: &str, name: &str, text: &str) -> Result<()> {
     let bytes: Vec<u8> = wide(text).iter().flat_map(|unit| unit.to_le_bytes()).collect();
     write(key, name, REG_SZ, &bytes)
 }
@@ -181,7 +262,7 @@ fn missing(result: WIN32_ERROR) -> bool {
     result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND
 }
 
-fn read_text(key: &str, name: &str) -> Result<Option<String>> {
+pub(crate) fn read_text(key: &str, name: &str) -> Result<Option<String>> {
     read_text_in(HKEY_CURRENT_USER, key, name)
 }
 
@@ -197,19 +278,58 @@ pub(crate) fn read_text_in(root: HKEY, key: &str, name: &str) -> Result<Option<S
     Ok(Some(String::from_utf16_lossy(&data[..(size as usize / 2).saturating_sub(1)])))
 }
 
-fn remove_tree(key: &str) -> Result<()> {
+fn entries<T>(root: HKEY, key: &str, mut read: impl FnMut(HKEY, u32) -> (WIN32_ERROR, T)) -> Result<Vec<T>> {
+    let wide_key = wide(key);
+    let mut opened = HKEY::default();
+    let result = unsafe { RegOpenKeyExW(root, PCWSTR(wide_key.as_ptr()), None, KEY_READ, &mut opened) };
+    if missing(result) {
+        return Ok(Vec::new());
+    }
+    checked(result, key)?;
+    let mut found = Vec::new();
+    let ended = loop {
+        let (result, entry) = read(opened, found.len() as u32);
+        if result.is_err() {
+            break result;
+        }
+        found.push(entry);
+    };
+    let _ = unsafe { RegCloseKey(opened) };
+    if ended == ERROR_NO_MORE_ITEMS { Ok(found) } else { checked(ended, key).map(|()| found) }
+}
+
+fn subkeys(root: HKEY, key: &str) -> Result<Vec<String>> {
+    entries(root, key, |key, index| {
+        let mut name = [0u16; 256];
+        let mut size = name.len() as u32;
+        let result = unsafe { RegEnumKeyExW(key, index, Some(PWSTR(name.as_mut_ptr())), &mut size, None, None, None, None) };
+        (result, until_nul(&name))
+    })
+}
+
+pub(crate) fn texts(key: &str) -> Result<Vec<(String, String)>> {
+    let names = entries(HKEY_CURRENT_USER, key, |key, index| {
+        let mut name = vec![0u16; 16384];
+        let mut size = name.len() as u32;
+        let result = unsafe { RegEnumValueW(key, index, Some(PWSTR(name.as_mut_ptr())), &mut size, None, None, None, None) };
+        (result, until_nul(&name))
+    })?;
+    names.into_iter().filter_map(|name| read_text(key, &name).map(|text| Some((name, text?))).transpose()).collect()
+}
+
+pub(crate) fn remove_tree(key: &str) -> Result<()> {
     let wide_key = wide(key);
     let result = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide_key.as_ptr())) };
     if missing(result) { Ok(()) } else { checked(result, key) }
 }
 
-fn remove_value(key: &str, name: &str) -> Result<()> {
+pub(crate) fn remove_value(key: &str, name: &str) -> Result<()> {
     let (wide_key, wide_name) = (wide(key), wide(name));
     let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(wide_key.as_ptr()), PCWSTR(wide_name.as_ptr())) };
     if missing(result) { Ok(()) } else { checked(result, key) }
 }
 
-fn take(place: &Place, key: &str, value: &str, ours: impl Fn(&str) -> bool) -> Result<()> {
+pub(crate) fn take(place: &Place, key: &str, value: &str, ours: impl Fn(&str) -> bool) -> Result<()> {
     if let Some(previous) = read_text(key, "")?
         && !ours(&previous)
     {
@@ -218,7 +338,7 @@ fn take(place: &Place, key: &str, value: &str, ours: impl Fn(&str) -> bool) -> R
     write_text(key, "", value)
 }
 
-fn release(place: &Place, key: &str, ours: impl Fn(&str) -> bool, whole: bool) -> Result<()> {
+pub(crate) fn release(place: &Place, key: &str, ours: impl Fn(&str) -> bool, whole: bool) -> Result<()> {
     if !read_text(key, "")?.is_some_and(|value| ours(&value)) {
         return Ok(());
     }
@@ -232,6 +352,18 @@ fn release(place: &Place, key: &str, ours: impl Fn(&str) -> bool, whole: bool) -
     }
 }
 
+fn with_first_frames(extension: &str, handler: u64, first_frames: bool) -> u64 {
+    if first_frames && extension == "png" && handler == IMAGE_THUMBNAIL { TEXTURE_THUMBNAIL } else { handler }
+}
+
+fn first_frames(place: &Place) -> Result<bool> {
+    Ok(read_number(&place.own(), "FirstFrames")?.is_none_or(|value| value != 0))
+}
+
+fn ticked(place: &Place) -> Result<Option<String>> {
+    read_text(&place.own(), "Thumbnails")
+}
+
 fn is_installed(place: &Place) -> Result<bool> {
     Ok(read_text(&place.uninstall_entry(), "DisplayName")?.is_some())
 }
@@ -242,7 +374,7 @@ pub fn current(place: &Place) -> Result<Option<Choices>> {
     }
     let offered = read_text(&place.own(), "Offered")?;
     let new = |name: &str| offered.as_ref().is_some_and(|offered| offered.split(',').all(|known| known != name));
-    let mut choices = Choices { thumbnails: Vec::new(), first_frames: read_number(&place.own(), "FirstFrames")?.is_none_or(|value| value != 0), opening: Vec::new(), classic_menu: false, new_menu: place.menu && package::is_registered()?, start_menu: place.shortcut().is_file() || new(START_MENU), updates: updates_on(place)? };
+    let mut choices = Choices { thumbnails: Vec::new(), first_frames: first_frames(place)?, opening: Vec::new(), classic_menu: false, new_menu: place.menu && package::is_registered()?, start_menu: place.shortcut().is_file() || new(START_MENU), updates: updates_on(place)? };
     for format in &FORMATS {
         let starts_on = new(format.extension) && !EDITED.contains(&format.extension);
         if starts_on || read_text(&place.extension(format.extension), "")?.as_deref() == Some(PROGID) {
@@ -250,12 +382,24 @@ pub fn current(place: &Place) -> Result<Option<Choices>> {
         }
         choices.classic_menu |= read_text(&place.verb(format.extension), "")?.is_some();
     }
-    for (extension, slot, _) in place.slots() {
-        if slot.ends_with(THUMBNAIL_SLOT) && (new(extension) || read_text(&slot, "")?.is_some_and(|class| is_ours(&class))) {
+    let ticked = ticked(place)?;
+    for extension in with_thumbnails() {
+        let on = match &ticked {
+            Some(ticked) => ticked.split(',').any(|name| name == extension),
+            None => read_text(&place.slot(extension, THUMBNAIL_SLOT), "")?.is_some_and(|class| is_ours(&class)),
+        };
+        if on || new(extension) {
             choices.thumbnails.push(extension);
         }
     }
     Ok(Some(choices))
+}
+
+pub(crate) fn hold_current(place: &Place, attempts: &mut Attempts) -> Result<Option<usize>> {
+    let Some(choices) = current(place)?.filter(|choices| !choices.thumbnails.is_empty()) else { return Ok(None) };
+    let library = libraries(&place.folder)?.into_iter().next().with_context(|| format!("{LIBRARY} is missing from {}", place.folder.display()))?;
+    let build = build_of(&library).with_context(|| format!("{} has no build in its name", library.display()))?;
+    claim::hold(place, &choices, build, Some(attempts)).map(Some)
 }
 
 pub(crate) fn updates_on(place: &Place) -> Result<bool> {
@@ -456,6 +600,16 @@ fn copy_library(from: &Path, place: &Place) -> Result<PathBuf> {
 }
 
 pub fn install(from: &Path, place: &Place, choices: &Choices) -> Result<Installed> {
+    if !place.watch {
+        return put_in_place(from, place, choices);
+    }
+    watcher::stop()?;
+    let installed = put_in_place(from, place, choices);
+    let started = if read_text(&place.sign_in(), NAME)?.is_some() { watcher::start(place) } else { Ok(()) };
+    installed.and_then(|installed| started.map(|()| installed))
+}
+
+fn put_in_place(from: &Path, place: &Place, choices: &Choices) -> Result<Installed> {
     ensure!(from.join(PROGRAM).is_file(), "{PROGRAM} is missing from {}", from.display());
     ensure!(from.join(MENU_LIBRARY).is_file(), "{MENU_LIBRARY} is missing from {}", from.display());
     ensure!(ui::runtime::is_beside(from), "the WinUI runtime is missing from {}", from.display());
@@ -491,7 +645,7 @@ pub fn install(from: &Path, place: &Place, choices: &Choices) -> Result<Installe
             write_text(&class, "AppID", PREVIEW_HOST)?;
             write_text(&place.windows("PreviewHandlers"), &braced(&id), &name)?;
         }
-        if handler == FILE_THUMBNAIL || handler == TEXTURE_THUMBNAIL {
+        if [FILE_THUMBNAIL, TEXTURE_THUMBNAIL, APP_THUMBNAIL].contains(&handler) {
             write_number(&class, "DisableProcessIsolation", 1)?;
         }
     }
@@ -522,13 +676,17 @@ pub fn install(from: &Path, place: &Place, choices: &Choices) -> Result<Installe
             remove_tree(&verb)?;
         }
     }
-    for (extension, slot, handler) in place.slots() {
-        let handler = if choices.first_frames && extension == "png" && handler == IMAGE_THUMBNAIL { TEXTURE_THUMBNAIL } else { handler };
-        if choices.thumbnails.contains(&extension) {
-            take(place, &slot, &braced(&class_id(handler, build)), is_ours)?;
-        } else {
-            release(place, &slot, is_ours, true)?;
-        }
+    claim::restore_apps(place)?;
+    for (extension, slot, _) in place.slots().iter().filter(|(extension, ..)| !choices.thumbnails.contains(extension)) {
+        release(place, slot, is_ours, true)?;
+        claim::forget(place, extension)?;
+    }
+    claim::hold(place, choices, build, None)?;
+    write_text(&place.own(), "Thumbnails", &choices.thumbnails.join(","))?;
+    if choices.thumbnails.is_empty() {
+        remove_value(&place.sign_in(), NAME)?;
+    } else {
+        write_text(&place.sign_in(), NAME, &watcher::command(place))?;
     }
 
     if choices.start_menu {
@@ -566,9 +724,14 @@ pub fn install(from: &Path, place: &Place, choices: &Choices) -> Result<Installe
 }
 
 pub fn uninstall(place: &Place) -> Result<()> {
+    if place.watch {
+        watcher::stop()?;
+    }
     if place.menu {
         package::unregister()?;
     }
+    remove_value(&place.sign_in(), NAME)?;
+    claim::restore_apps(place)?;
     for (_, slot, _) in place.slots() {
         release(place, &slot, is_ours, true)?;
     }
@@ -597,25 +760,25 @@ pub fn uninstall(place: &Place) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, FreeLibrary, HMODULE};
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
     use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW};
     use windows::Win32::Security::{CreateWellKnownSid, DuplicateTokenEx, PSID, RevertToSelf, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenImpersonation, TokenIntegrityLevel, WinLowLabelSid};
     use windows::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetThreadToken};
-    use windows::core::PWSTR;
 
-    struct Sandbox {
+    pub(crate) struct Sandbox {
         software: String,
+        shared: String,
         base: PathBuf,
-        from: PathBuf,
-        place: Place,
+        pub(crate) from: PathBuf,
+        pub(crate) place: Place,
     }
 
     impl Sandbox {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let software = format!("Software\\FocusViewerTest{name}{}", std::process::id());
             let base = std::env::temp_dir().join(format!("focusviewer-test-{name}-{}", std::process::id()));
             let from = base.join("from");
@@ -627,14 +790,20 @@ mod tests {
                 std::fs::write(file, name).unwrap();
             }
             let low_software = format!("Software\\AppDataLow\\Software\\FocusViewerTest{name}{}", std::process::id());
-            let place = Place { software: software.clone(), low_software, folder: base.join("to"), start_menu: base.join("start menu"), menu: false };
-            Self { software, base, from, place }
+            let shared = format!("{software}Shared");
+            let place = Place { software: software.clone(), low_software, folder: base.join("to"), start_menu: base.join("start menu"), menu: false, watch: false, shared: Shared::User(shared.clone()) };
+            Self { software, shared, base, from, place }
+        }
+
+        pub(crate) fn write_shared(&self, key: &str, text: &str) {
+            write_text(&format!("{}\\{key}", self.shared), "", text).unwrap();
         }
     }
 
     impl Drop for Sandbox {
         fn drop(&mut self) {
             let _ = remove_tree(&self.software);
+            let _ = remove_tree(&self.shared);
             let _ = remove_tree(&self.place.low_software);
             let _ = std::fs::remove_dir_all(&self.base);
         }
@@ -683,7 +852,7 @@ mod tests {
         FORMATS.iter().find(|format| format.extension == "glb").unwrap()
     }
 
-    fn everything() -> Choices {
+    pub(crate) fn everything() -> Choices {
         Choices { thumbnails: with_thumbnails().collect(), first_frames: false, opening: extensions().collect(), classic_menu: true, new_menu: false, start_menu: true, updates: true }
     }
 
@@ -885,13 +1054,13 @@ mod tests {
     }
 
     #[derive(Clone, Debug, PartialEq)]
-    enum Value {
+    pub(crate) enum Value {
         Text(String),
         Number(u32),
         Other(u32, Vec<u8>),
     }
 
-    type Snapshot = BTreeMap<String, BTreeMap<String, Value>>;
+    pub(crate) type Snapshot = BTreeMap<String, BTreeMap<String, Value>>;
 
     fn snapshot(root: &str) -> Snapshot {
         let mut found = Snapshot::new();
@@ -946,7 +1115,7 @@ mod tests {
         }
     }
 
-    fn with_values(snapshot: &Snapshot) -> Snapshot {
+    pub(crate) fn with_values(snapshot: &Snapshot) -> Snapshot {
         snapshot.iter().filter(|(_, values)| !values.is_empty()).map(|(key, values)| (key.clone(), values.clone())).collect()
     }
 
@@ -961,12 +1130,12 @@ mod tests {
             key.strip_prefix(&format!("{}\\", self.software)).unwrap().to_string()
         }
 
-        fn snapshot(&self) -> Snapshot {
+        pub(crate) fn snapshot(&self) -> Snapshot {
             snapshot(&self.software)
         }
     }
 
-    fn nothing() -> Choices {
+    pub(crate) fn nothing() -> Choices {
         Choices { thumbnails: Vec::new(), first_frames: false, opening: Vec::new(), classic_menu: false, new_menu: false, start_menu: false, updates: true }
     }
 
@@ -1043,11 +1212,13 @@ mod tests {
         text(entry.clone(), "DisplayIcon", &program);
         text(entry.clone(), "InstallLocation", &place.folder.display().to_string());
         text(entry.clone(), "UninstallString", &format!("\"{program}\" --uninstall"));
+        text(place.own(), "Thumbnails", &FORMATS.iter().map(|format| format.extension).chain(IMAGES).collect::<Vec<_>>().join(","));
+        text(place.windows("Run"), "FocusViewer", &format!("\"{program}\" --watch"));
         text(place.own(), "Offered", &FORMATS.iter().map(|format| format.extension).chain(IMAGES).chain(["start menu"]).collect::<Vec<_>>().join(","));
         let mut number = |key: String, name: &str, value: u32| {
             expected.entry(sandbox.relative(&key)).or_default().insert(name.to_string(), Value::Number(value));
         };
-        for handler in [FILE_THUMBNAIL, TEXTURE_THUMBNAIL] {
+        for handler in [FILE_THUMBNAIL, TEXTURE_THUMBNAIL, APP_THUMBNAIL] {
             number(place.classes(&format!("CLSID\\{}", braced(&class_id(handler, build)))), "DisableProcessIsolation", 1);
         }
         number(entry.clone(), "NoModify", 1);

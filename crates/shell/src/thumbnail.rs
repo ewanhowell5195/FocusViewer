@@ -14,15 +14,18 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
-use viewer::handlers::PROGRAM;
+use viewer::claim::{Drawer, drawer};
+use viewer::handlers::{IMAGE_THUMBNAIL, PROGRAM, TEXTURE_THUMBNAIL};
+use viewer::install::Place;
+use viewer::system::wide;
 use viewer::thumbnails::{SERVE, ask};
-use windows::Win32::Foundation::{E_POINTER, E_UNEXPECTED};
+use windows::Win32::Foundation::{E_POINTER, E_UNEXPECTED, SIZE};
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GetDIBits, GetObjectW, HBITMAP};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, STREAM_SEEK_SET};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSIDFromString, CoCreateInstance, IPersistFile, IStream, STGM_READ, STGM_SHARE_DENY_NONE, STREAM_SEEK_SET};
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW};
 use windows::Win32::UI::Shell::PropertiesSystem::{IInitializeWithFile, IInitializeWithFile_Impl, IInitializeWithStream, IInitializeWithStream_Impl};
-use windows::Win32::UI::Shell::{IThumbnailProvider, IThumbnailProvider_Impl, SHCreateMemStream, WTS_ALPHATYPE, WTSAT_ARGB};
-use windows::core::{GUID, Interface, Owned, PCWSTR, Ref, implement};
+use windows::Win32::UI::Shell::{IEIFLAG_OFFLINE, IEIFLAG_ORIGSIZE, IEIFLAG_SCREEN, IExtractImage, IInitializeWithItem, IShellItem, IThumbnailProvider, IThumbnailProvider_Impl, SHCreateItemFromParsingName, SHCreateMemStream, SHCreateStreamOnFileEx, WTS_ALPHATYPE, WTSAT_ARGB, WTSAT_UNKNOWN};
+use windows::core::{GUID, IUnknown, Interface, Owned, PCWSTR, Ref, implement};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LARGEST: u32 = 2560;
@@ -75,6 +78,10 @@ impl FileThumbnail {
 
     pub fn textures() -> Self {
         Self { path: RefCell::new(None), draw: texture, _using: Using::new() }
+    }
+
+    pub fn for_app() -> Self {
+        Self { path: RefCell::new(None), draw: for_app, _using: Using::new() }
     }
 }
 
@@ -218,6 +225,48 @@ fn texture(path: &Path, size: u32) -> Result<Thumbnail> {
         }
     }
     image(&unsafe { SHCreateMemStream(Some(&bytes)) }.context("the file is too large to read")?, size)
+}
+
+fn open(path: &Path) -> Result<IStream> {
+    Ok(unsafe { SHCreateStreamOnFileEx(PCWSTR(wide(path).as_ptr()), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, false, None)? })
+}
+
+fn theirs(class: &str, path: &Path, size: u32) -> Result<Thumbnail> {
+    let name = wide(path);
+    let name = PCWSTR(name.as_ptr());
+    let (mut made, mut alpha) = (HBITMAP::default(), WTSAT_UNKNOWN);
+    unsafe {
+        let class = CLSIDFromString(PCWSTR(wide(class).as_ptr())).with_context(|| format!("{class} is not a class"))?;
+        let maker: IUnknown = CoCreateInstance(&class, None, CLSCTX_INPROC_SERVER)?;
+        if let Ok(maker) = maker.cast::<IInitializeWithStream>() {
+            maker.Initialize(&open(path)?, STGM_READ.0)?;
+        } else if let Ok(maker) = maker.cast::<IInitializeWithItem>() {
+            maker.Initialize(&SHCreateItemFromParsingName::<_, _, IShellItem>(name, None)?, STGM_READ.0)?;
+        } else if let Ok(maker) = maker.cast::<IInitializeWithFile>() {
+            maker.Initialize(name, STGM_READ.0)?;
+        } else {
+            maker.cast::<IPersistFile>()?.Load(name, STGM_READ)?;
+        }
+        if let Ok(maker) = maker.cast::<IThumbnailProvider>() {
+            maker.GetThumbnail(size, &mut made, &mut alpha)?;
+        } else {
+            let maker: IExtractImage = maker.cast()?;
+            let (mut place, mut priority, mut flags) = ([0; 260], 0, IEIFLAG_SCREEN | IEIFLAG_OFFLINE | IEIFLAG_ORIGSIZE);
+            maker.GetLocation(&mut place, &mut priority, &SIZE { cx: size as i32, cy: size as i32 }, 32, &mut flags)?;
+            made = maker.Extract()?;
+        }
+        Ok((Owned::new(made), alpha))
+    }
+}
+
+fn for_app(path: &Path, size: u32) -> Result<Thumbnail> {
+    let extension = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    match drawer(&Place::standard()?, &extension)?.context("nothing else makes thumbnails of this type")? {
+        Drawer::Ours(IMAGE_THUMBNAIL) => image(&open(path)?, size),
+        Drawer::Ours(TEXTURE_THUMBNAIL) => texture(path, size),
+        Drawer::Ours(_) => square(&render_outside(path, size)?, size),
+        Drawer::Theirs(class) => theirs(&class, path, size),
+    }
 }
 
 fn provide(size: u32, out: *mut HBITMAP, alpha: *mut WTS_ALPHATYPE, draw: impl FnOnce(u32) -> Result<Thumbnail>) -> windows::core::Result<()> {

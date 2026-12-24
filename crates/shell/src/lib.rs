@@ -8,7 +8,7 @@ use preview::{FilePreview, StreamPreview};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use thumbnail::{FileThumbnail, StreamThumbnail};
-use viewer::handlers::{FILE_PREVIEW, FILE_THUMBNAIL, IMAGE_THUMBNAIL, STREAM_PREVIEW, STREAM_THUMBNAIL, TEXTURE_THUMBNAIL, handler_of};
+use viewer::handlers::{APP_THUMBNAIL, FILE_PREVIEW, FILE_THUMBNAIL, IMAGE_THUMBNAIL, STREAM_PREVIEW, STREAM_THUMBNAIL, TEXTURE_THUMBNAIL, handler_of};
 use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_POINTER, HMODULE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl, IStream, STATFLAG_NONAME, STATSTG};
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW};
@@ -88,6 +88,7 @@ impl IClassFactory_Impl for Factory_Impl {
             }
             IMAGE_THUMBNAIL => StreamThumbnail::images().into(),
             TEXTURE_THUMBNAIL => FileThumbnail::textures().into(),
+            APP_THUMBNAIL => FileThumbnail::for_app().into(),
             STREAM_PREVIEW => {
                 pin()?;
                 StreamPreview::new().into()
@@ -119,7 +120,7 @@ unsafe extern "system" fn DllGetClassObject(class: *const GUID, iid: *const GUID
     unsafe {
         *object = std::ptr::null_mut();
         let handler = handler_of(&*class);
-        if ![STREAM_THUMBNAIL, FILE_THUMBNAIL, STREAM_PREVIEW, FILE_PREVIEW, IMAGE_THUMBNAIL, TEXTURE_THUMBNAIL].contains(&handler) {
+        if ![STREAM_THUMBNAIL, FILE_THUMBNAIL, STREAM_PREVIEW, FILE_PREVIEW, IMAGE_THUMBNAIL, TEXTURE_THUMBNAIL, APP_THUMBNAIL].contains(&handler) {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
         let factory: IClassFactory = Factory { handler, _using: Using::new() }.into();
