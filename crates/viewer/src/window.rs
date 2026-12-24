@@ -1,6 +1,6 @@
 use crate::json::{self, Json};
 use crate::json_view::TextView;
-use crate::overlay::{Note, Place};
+use crate::overlay::{Button, Look, Note, Place};
 use crate::screen::{Screen, device_lost};
 use crate::setup::SETUP;
 use crate::system::{self, point};
@@ -28,6 +28,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowA
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW};
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
@@ -46,7 +47,11 @@ const WHEEL: f32 = 2.0;
 const LABEL: f32 = 22.0;
 const FRAME: f32 = 12.0;
 const DOLLY: f32 = 0.01;
-
+const BUTTONS: [(Command, &str); 2] = [(Command::Open, "Open a model"), (Command::Settings, "Settings")];
+const BUTTON_WIDTH: f32 = 128.0;
+const BUTTON_HEIGHT: f32 = 32.0;
+const BUTTON_GAP: f32 = 8.0;
+const DROP_TEXT: &str = "or drop a 3D model here";
 const CLICK_SLACK: i32 = 4;
 const OCCLUDED_WAIT: u32 = 200;
 const MENU_FRAME: u32 = 16;
@@ -274,6 +279,8 @@ pub struct Viewer {
     stance: Stance,
     glide: Option<Glide>,
     drag: Option<Drag>,
+    hot: Option<Command>,
+    pressed: Option<Command>,
     sample: u32,
     ticked: Instant,
     dark: bool,
@@ -355,6 +362,7 @@ mod outside {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
     use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, DestroyMenu, EndMenu, HMENU, MSG, MSGF_MENU, MenuItemFromPoint, SetWindowsHookExW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, UnhookWindowsHookEx, WH_MSGFILTER, WM_LBUTTONUP};
 
     pub use crate::system::{ask_for_model, copy_image};
@@ -367,6 +375,10 @@ mod outside {
         command.spawn().map(drop)
     }
 
+    pub fn notice_leaving(window: HWND) {
+        let mut leaving = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
+        let _ = unsafe { TrackMouseEvent(&mut leaving) };
+    }
 
     pub fn saved_fov() -> Result<f32> {
         let place = crate::install::Place::standard()?;
@@ -492,6 +504,8 @@ impl Viewer {
             stance: Stance { offset: Vec3::ZERO, zoom: 1.0 },
             glide: None,
             drag: None,
+            hot: None,
+            pressed: None,
             sample: 0,
             ticked: Instant::now(),
             dark,
@@ -813,7 +827,7 @@ impl Viewer {
     }
 
     fn label(&self) -> f32 {
-        (LABEL * unsafe { GetDpiForWindow(self.window) } as f32 / 96.0).round()
+        self.scaled(LABEL)
     }
 
     fn set_fov(&mut self, fov: f32) {
@@ -893,12 +907,70 @@ impl Viewer {
         }
     }
 
+    fn scaled(&self, length: f32) -> f32 {
+        (length * unsafe { GetDpiForWindow(self.window) } as f32 / 96.0).round()
+    }
+
+    fn button_place(&self, index: usize) -> [f32; 4] {
+        let size = client_size(self.window);
+        let (width, height, gap) = (self.scaled(BUTTON_WIDTH), self.scaled(BUTTON_HEIGHT), self.scaled(BUTTON_GAP));
+        let row = BUTTONS.len() as f32 * (width + gap) - gap;
+        let left = ((size.0 as f32 - row) / 2.0).floor() + index as f32 * (width + gap);
+        let top = (size.1 as f32 / 2.0).floor() - height;
+        [left, top, left + width, top + height]
+    }
+
+    fn has_buttons(&self) -> bool {
+        self.source.is_none() && self.failure.is_none()
+    }
+
+    fn button_at(&self, at: (i32, i32)) -> Option<Command> {
+        let inside = |[left, top, right, bottom]: [f32; 4]| (left..right).contains(&(at.0 as f32)) && (top..bottom).contains(&(at.1 as f32));
+        (0..BUTTONS.len()).find(|index| self.has_buttons() && inside(self.button_place(*index))).map(|index| BUTTONS[index].0)
+    }
+
+    fn buttons(&self) -> Vec<Button> {
+        if !self.has_buttons() {
+            return Vec::new();
+        }
+        let look = |command| match (self.hot == Some(command), self.pressed) {
+            (true, Some(pressed)) if pressed == command => Look::Pressed,
+            (true, None) => Look::Hot,
+            _ => Look::Plain,
+        };
+        BUTTONS.iter().enumerate().map(|(index, (command, text))| Button { place: self.button_place(index), text, look: look(*command) }).collect()
+    }
+
+    fn hover(&mut self, at: Option<(i32, i32)>) {
+        let hot = at.filter(|_| self.drag.is_none()).and_then(|at| self.button_at(at));
+        if hot == self.hot {
+            return;
+        }
+        self.hot = hot;
+        if hot.is_some() {
+            outside::notice_leaving(self.window);
+        }
+        self.redraw();
+    }
+
+    fn hold(&mut self, command: Command) {
+        self.pressed = Some(command);
+        self.hot = Some(command);
+        unsafe {
+            SetCapture(self.window);
+            let _ = SetFocus(Some(self.window));
+        }
+        self.redraw();
+    }
+
     fn notes(&self) -> Vec<Note> {
         let mut notes = Vec::new();
         if let Some(failure) = &self.failure {
             notes.push(Note { place: Place::Middle, text: failure.clone() });
         } else if self.source.is_none() {
-            notes.push(Note { place: Place::Middle, text: "Drop a 3D model here, or press Ctrl+O".into() });
+            let size = client_size(self.window);
+            let top = self.button_place(0)[3] + self.scaled(BUTTON_GAP);
+            notes.push(Note { place: Place::Under { middle: size.0 as f32 / 2.0, top, width: size.0 as f32 }, text: DROP_TEXT.into() });
         }
         if let Some(news) = &self.news {
             notes.push(Note { place: Place::BottomRight, text: news.clone() });
@@ -945,6 +1017,7 @@ impl Viewer {
         let elapsed = self.ticked.elapsed().as_secs_f32().min(0.1);
         self.ticked = Instant::now();
         let notes = self.notes();
+        let buttons = self.buttons();
         let background = self.background();
         let dpi = unsafe { GetDpiForWindow(self.window) } as f32;
         let Some(screen) = &mut self.screen else { return Ok(false) };
@@ -998,7 +1071,7 @@ impl Viewer {
             }
             (None, None) => screen.renderer.blank(size)?,
         }
-        let visible = screen.present(&background, &notes, dpi, self.dark)?;
+        let visible = screen.present(&background, &notes, &buttons, dpi, self.dark)?;
         match next_frame(busy, visible, self.in_menu) {
             Some(Next::Now) => {
                 let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
@@ -1548,6 +1621,11 @@ fn handle(cell: &RefCell<Viewer>, window: HWND, message: u32, wparam: WPARAM, lp
             viewer.redraw();
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN => {
+            let held = if message == WM_LBUTTONDOWN { cell.try_borrow().ok()?.button_at(point(lparam)) } else { None };
+            if let Some(command) = held {
+                cell.try_borrow_mut().ok()?.hold(command);
+                return Some(LRESULT(0));
+            }
             let modified = wparam.0 as u32 & (MK_CONTROL | MK_SHIFT).0 != 0;
             let grip = match message {
                 WM_MBUTTONDOWN => Grip::Dolly,
@@ -1556,9 +1634,24 @@ fn handle(cell: &RefCell<Viewer>, window: HWND, message: u32, wparam: WPARAM, lp
             };
             cell.try_borrow_mut().ok()?.grab(grip, message, point(lparam));
         }
-        WM_MOUSEMOVE => cell.try_borrow_mut().ok()?.drag_to(point(lparam)),
+        WM_MOUSEMOVE => {
+            let mut viewer = cell.try_borrow_mut().ok()?;
+            viewer.drag_to(point(lparam));
+            viewer.hover(Some(point(lparam)));
+        }
+        WM_MOUSELEAVE => cell.try_borrow_mut().ok()?.hover(None),
         WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP => {
             let down = message - 1;
+            let released = if message == WM_LBUTTONUP { cell.try_borrow_mut().ok()?.pressed.take() } else { None };
+            if let Some(command) = released {
+                let _ = unsafe { ReleaseCapture() };
+                cell.borrow_mut().redraw();
+                let on_it = cell.borrow().button_at(point(lparam)) == Some(command);
+                if on_it {
+                    run(cell, command);
+                }
+                return Some(LRESULT(0));
+            }
             let ended = {
                 let mut viewer = cell.try_borrow_mut().ok()?;
                 if viewer.drag.as_ref().is_some_and(|drag| drag.button == down) { viewer.drag.take() } else { None }
@@ -1570,7 +1663,13 @@ fn handle(cell: &RefCell<Viewer>, window: HWND, message: u32, wparam: WPARAM, lp
                 }
             }
         }
-        WM_CAPTURECHANGED => cell.try_borrow_mut().ok()?.drag = None,
+        WM_CAPTURECHANGED => {
+            let mut viewer = cell.try_borrow_mut().ok()?;
+            viewer.drag = None;
+            if viewer.pressed.take().is_some() {
+                viewer.redraw();
+            }
+        }
         WM_LBUTTONDBLCLK => {
             let mut viewer = cell.try_borrow_mut().ok()?;
             if let Err(error) = viewer.center_on(point(lparam)) {
@@ -1714,6 +1813,8 @@ mod tests {
             unsafe { DestroyMenu(menu)? };
             Ok(ANSWER.replace(0))
         }
+
+        pub fn notice_leaving(_: HWND) {}
 
         pub fn ask_for_model(_: HWND) -> Option<PathBuf> {
             ASKED.set(ASKED.get() + 1);
@@ -2099,7 +2200,8 @@ mod tests {
             assert_eq!(viewer.dark, system::prefers_dark());
             assert_eq!(viewer.checked(Command::Background), !viewer.dark);
         }
-        assert!(test.notes().iter().any(|note| note.place == Place::Middle && note.text.contains("Drop a 3D model here")));
+        assert_eq!(test.notes().iter().map(|note| note.text.as_str()).collect::<Vec<_>>(), [DROP_TEXT]);
+        assert_eq!(test.viewer().buttons().iter().map(|button| button.text).collect::<Vec<_>>(), ["Open a model", "Settings"]);
         assert_eq!(test.settle(), 1);
         for key in [VK_R, VK_SPACE, VK_N, VK_I, VK_LEFT, VK_RIGHT, VK_F5] {
             test.key(key);
@@ -2669,6 +2771,50 @@ mod tests {
         assert_eq!(COPIED.with_borrow(Vec::len), 1);
         test.right_click((50, 50), id_of(Command::Close));
         assert!(!test.alive());
+    }
+
+    fn middle_of(test: &Test, index: usize) -> (i32, i32) {
+        let [left, top, right, bottom] = test.viewer().button_place(index);
+        (((left + right) / 2.0) as i32, ((top + bottom) / 2.0) as i32)
+    }
+
+    #[test]
+    fn an_empty_window_has_buttons_to_open_a_model_and_the_settings() {
+        let test = Test::new(None);
+        let (open, settings) = (middle_of(&test, 0), middle_of(&test, 1));
+        test.send(WM_LBUTTONDOWN, 0, spot(settings));
+        test.send(WM_LBUTTONUP, 0, spot(settings));
+        SPAWNED.with_borrow(|spawned| assert_eq!(spawned.iter().map(|(_, args)| args.clone()).collect::<Vec<_>>(), [vec![std::ffi::OsString::from(SETUP)]]));
+        CHOICE.set(Some(model("pillar.glb")));
+        test.send(WM_LBUTTONDOWN, 0, spot(open));
+        assert_eq!(ASKED.get(), 0, "a button acts when it is let go");
+        test.send(WM_LBUTTONUP, 0, spot(open));
+        assert_eq!(ASKED.get(), 1);
+        test.loaded();
+        assert!(test.viewer().shown.is_some() && test.viewer().buttons().is_empty() && test.notes().is_empty());
+        test.send(WM_LBUTTONDOWN, 0, spot(settings));
+        assert!(test.viewer().drag.is_some(), "the model can be dragged where the buttons were");
+        test.send(WM_LBUTTONUP, 0, spot(settings));
+        assert_eq!(SPAWNED.with_borrow(Vec::len), 1);
+    }
+
+    #[test]
+    fn the_buttons_show_the_mouse_and_can_be_backed_out_of() {
+        let test = Test::new(None);
+        let looks = || test.viewer().buttons().iter().map(|button| button.look).collect::<Vec<_>>();
+        let (open, settings) = (middle_of(&test, 0), middle_of(&test, 1));
+        assert!(looks() == [Look::Plain, Look::Plain]);
+        test.send(WM_MOUSEMOVE, 0, spot(open));
+        assert!(looks() == [Look::Hot, Look::Plain]);
+        test.send(WM_LBUTTONDOWN, 0, spot(open));
+        assert!(looks() == [Look::Pressed, Look::Plain]);
+        test.send(WM_MOUSEMOVE, 0, spot(settings));
+        assert!(looks() == [Look::Plain, Look::Plain]);
+        test.send(WM_LBUTTONUP, 0, spot(settings));
+        assert!(looks() == [Look::Plain, Look::Hot]);
+        test.send(WM_MOUSELEAVE, 0, 0);
+        assert!(looks() == [Look::Plain, Look::Plain]);
+        assert_eq!((ASKED.get(), SPAWNED.with_borrow(Vec::len)), (0, 0));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::overlay::{Note, Overlay};
+use crate::overlay::{Button, Note, Overlay};
 use anyhow::{Context, Result};
 use focusviewer::render::{Background, Renderer};
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HWND};
@@ -75,15 +75,15 @@ impl Screen {
         Ok(())
     }
 
-    pub fn present(&mut self, background: &Background, notes: &[Note], dpi: f32, dark: bool) -> Result<bool> {
+    pub fn present(&mut self, background: &Background, notes: &[Note], buttons: &[Button], dpi: f32, dark: bool) -> Result<bool> {
         let chain = self.chain.as_ref().context("the window has no surface")?;
         self.renderer.present(self.target.as_ref().context("the window has no surface")?, background)?;
-        if !notes.is_empty() {
+        if !notes.is_empty() || !buttons.is_empty() {
             let overlay = match &self.overlay {
                 Some(overlay) => overlay,
                 None => self.overlay.insert(Overlay::new()?),
             };
-            overlay.draw(&unsafe { chain.GetBuffer::<IDXGISurface>(0)? }, self.size, dpi, dark, notes)?;
+            overlay.draw(&unsafe { chain.GetBuffer::<IDXGISurface>(0)? }, self.size, dpi, dark, notes, buttons)?;
         }
         let result = unsafe { chain.Present(1, DXGI_PRESENT(0)) };
         result.ok()?;

@@ -25,11 +25,26 @@ pub struct Note {
     pub text: String,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Look {
+    Plain,
+    Hot,
+    Pressed,
+}
+
+pub struct Button {
+    pub place: [f32; 4],
+    pub text: &'static str,
+    pub look: Look,
+}
+
 pub struct Overlay {
     factory: ID2D1Factory,
     writer: IDWriteFactory,
     format: IDWriteTextFormat,
 }
+
+const BUTTON_RADIUS: f32 = 4.0;
 
 fn color(value: f32, alpha: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: value, g: value, b: value, a: alpha }
@@ -44,7 +59,7 @@ impl Overlay {
         }
     }
 
-    pub fn draw(&self, surface: &IDXGISurface, size: (u32, u32), dpi: f32, dark: bool, notes: &[Note]) -> Result<()> {
+    pub fn draw(&self, surface: &IDXGISurface, size: (u32, u32), dpi: f32, dark: bool, notes: &[Note], buttons: &[Button]) -> Result<()> {
         let properties = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: dpi, dpiY: dpi, ..Default::default() };
         let (width, height) = (size.0 as f32 * 96.0 / dpi, size.1 as f32 * 96.0 / dpi);
         let (paper, ink) = if dark { (color(0.08, 0.78), color(0.93, 1.0)) } else { (color(1.0, 0.82), color(0.1, 1.0)) };
@@ -80,6 +95,23 @@ impl Overlay {
                 let rect = D2D_RECT_F { left, top, right: left + w, bottom: top + h };
                 target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 6.0, radiusY: 6.0 }, &paper);
                 target.DrawTextLayout(Vector2 { X: left + PADDING, Y: top + PADDING }, &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            for button in buttons {
+                let [left, top, right, bottom] = button.place.map(|edge| edge * 96.0 / dpi);
+                let shape = |inset: f32| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: left + inset, top: top + inset, right: right - inset, bottom: bottom - inset }, radiusX: BUTTON_RADIUS, radiusY: BUTTON_RADIUS };
+                let strength = match button.look {
+                    Look::Plain => 0.09,
+                    Look::Hot => 0.15,
+                    Look::Pressed => 0.05,
+                };
+                let shade = if dark { 1.0 } else { 0.0 };
+                target.FillRoundedRectangle(&shape(0.0), &target.CreateSolidColorBrush(&color(shade, strength), None)?);
+                target.DrawRoundedRectangle(&shape(0.5), &target.CreateSolidColorBrush(&color(shade, 0.14), None)?, 1.0, None);
+                let text: Vec<u16> = button.text.encode_utf16().collect();
+                let layout = self.writer.CreateTextLayout(&text, &self.format, right - left, bottom - top)?;
+                layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                target.DrawTextLayout(Vector2 { X: left, Y: top }, &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
             target.EndDraw(None, None)?;
         }
