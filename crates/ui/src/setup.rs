@@ -18,10 +18,10 @@ unsafe trait IWindowNative: IUnknown {
 
 pub const THUMBNAILS_HEADER: &str = "Thumbnails";
 pub const OPENING_HEADER: &str = "Opening";
-pub const MODELS_NOTE: &str = "Thumbnails covers the preview pane too.\nOpening makes FocusViewer the app that opens the file.";
-pub const IMAGES_NOTE: &str = "Thumbnails covers the preview pane too, where animated images play.\nSmall images are scaled up to fill the space.";
+pub const MODELS_NOTE: &str = "Thumbnails covers the preview pane too. Opening makes FocusViewer the app that opens the file.";
+pub const IMAGES_NOTE: &str = "Thumbnails covers the preview pane too, where animated images play. Small images are scaled up to fill the space.";
 pub const FIRST_FRAMES_TEXT: &str = "Only show the first frame in thumbnails";
-pub const FIRST_FRAMES_NOTE: &str = "Applies to .png textures with a .png.mcmeta animation file.\nNeeds Thumbnails ticked for .png in the Images tab.";
+pub const FIRST_FRAMES_NOTE: &str = "Applies to .png textures with a .png.mcmeta animation file. Needs Thumbnails ticked for .png in the Images tab.";
 pub const TURN_ON_PNG_TEXT: &str = "Turn on .png in the Images tab";
 pub const CLASSIC_TEXT: &str = "Preview with FocusViewer in the classic menu";
 pub const NEW_MENU_TEXT: &str = "Preview with FocusViewer in the Windows 11 menu";
@@ -57,7 +57,7 @@ pub enum Tab {
     General,
 }
 
-pub const TABS: [Tab; 4] = [Tab::Models, Tab::Minecraft, Tab::Images, Tab::General];
+pub const TABS: [Tab; 4] = [Tab::Models, Tab::Images, Tab::Minecraft, Tab::General];
 
 pub fn all_thumbnails_id(tab: Tab) -> String {
     format!("all-thumbnails-{tab:?}")
@@ -363,9 +363,12 @@ pub(crate) fn rows(grid: &Grid, count: usize, star: Option<usize>) -> Result<()>
     Ok(())
 }
 
+const FIRST_HEADING: f64 = 7.0;
+
 fn section(body: &StackPanel, title: &str) -> Result<()> {
     let heading = label(title, Some("BodyStrongTextBlockStyle"))?;
-    element(&heading)?.SetMargin(edges(0.0, 20.0, 0.0, 4.0))?;
+    let first = body.cast::<Panel>()?.Children()?.cast::<IVector<UIElement>>()?.Size()? == 0;
+    element(&heading)?.SetMargin(edges(0.0, if first { FIRST_HEADING } else { 20.0 }, 0.0, 4.0))?;
     add(body, &heading)
 }
 
@@ -481,7 +484,7 @@ fn launch() -> Result<()> {
         add(&pages, &body)?;
         bodies.push(body);
     }
-    let [models, minecraft, images, general] = &bodies[..] else { unreachable!("every tab has a page") };
+    let [models, images, minecraft, general] = &bodies[..] else { unreachable!("every tab has a page") };
     let mut columns = table(models, &form, Tab::Models)?;
     columns.extend(table(minecraft, &form, Tab::Minecraft)?);
     columns.extend(table(images, &form, Tab::Images)?);
