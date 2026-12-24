@@ -10,7 +10,7 @@ use windows::Management::Deployment::{AddPackageOptions, DeploymentResult, Packa
 use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::Storage::Packaging::Appx::{APPX_COMPRESSION_OPTION_NONE, APPX_PACKAGE_SETTINGS, AppxFactory, IAppxFactory};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CreateUri, STGM_CREATE, STGM_SHARE_EXCLUSIVE, STGM_WRITE, Uri_CREATE_CANONICALIZE};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage, CreateUri, STGM_CREATE, STGM_SHARE_EXCLUSIVE, STGM_WRITE, Uri_CREATE_CANONICALIZE};
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHCreateMemStream, SHCreateStreamOnFileEx, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -84,12 +84,13 @@ fn version_of(manifest: &str, logo: &[u8]) -> String {
     format!("1.{}.{}.{}", part(0), part(16), part(32))
 }
 
-fn start_com() {
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+fn start_com() -> Result<()> {
+    unsafe { CoIncrementMTAUsage() }?;
+    Ok(())
 }
 
 fn ours() -> Result<Vec<Package>> {
-    start_com();
+    start_com()?;
     let found = PackageManager::new()?.FindPackagesByUserSecurityIdNamePublisher(&HSTRING::new(), &HSTRING::from(NAME), &HSTRING::from(PUBLISHER))?;
     Ok(found.into_iter().collect())
 }
@@ -102,7 +103,7 @@ fn is_current(package: &Package, folder: &Path) -> Result<bool> {
 }
 
 fn write_package(to: &Path) -> Result<()> {
-    start_com();
+    start_com()?;
     let factory: IAppxFactory = unsafe { CoCreateInstance(&AppxFactory, None, CLSCTX_INPROC_SERVER)? };
     let file = wide(to.display().to_string());
     let output = unsafe { SHCreateStreamOnFileEx(PCWSTR(file.as_ptr()), (STGM_CREATE | STGM_WRITE | STGM_SHARE_EXCLUSIVE).0, FILE_ATTRIBUTE_NORMAL.0, true, None)? };
@@ -130,7 +131,7 @@ pub fn error_file(package: &Path) -> PathBuf {
 }
 
 pub fn add(package: &Path, folder: &Path) -> Result<()> {
-    start_com();
+    start_com()?;
     let options = AddPackageOptions::new()?;
     options.SetExternalLocationUri(&Uri::CreateUri(&HSTRING::from(folder.display().to_string()))?)?;
     options.SetAllowUnsigned(true)?;
@@ -210,7 +211,16 @@ mod tests {
     use super::*;
     use crate::system::tests::Folder;
     use windows::Win32::Storage::Packaging::Appx::{APPX_PACKAGE_ARCHITECTURE_NEUTRAL, IAppxPackageReader};
-    use windows::Win32::System::Com::{IStream, STGM_READ, STGM_SHARE_DENY_WRITE};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, IStream, STGM_READ, STGM_SHARE_DENY_WRITE};
+
+    #[test]
+    fn looking_for_the_package_leaves_the_thread_free_for_a_window() {
+        let window = std::thread::spawn(|| {
+            ours().unwrap();
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        });
+        window.join().unwrap().unwrap();
+    }
 
     fn balanced(xml: &str) -> Result<(), String> {
         let mut open = Vec::new();
