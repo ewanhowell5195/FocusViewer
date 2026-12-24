@@ -397,7 +397,7 @@ mod tests {
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                 std::fs::write(file, name).unwrap();
             }
-            let place = Place { software: format!("Software\\FocusViewerTestMain{name}{}", std::process::id()), folder: base.join("to"), start_menu: base.join("start menu"), menu: false };
+            let place = Place { software: format!("Software\\FocusViewerTestMain{name}{}", std::process::id()), low_software: format!("Software\\AppDataLow\\Software\\FocusViewerTestMain{name}{}", std::process::id()), folder: base.join("to"), start_menu: base.join("start menu"), menu: false };
             Self { base, from, place }
         }
     }

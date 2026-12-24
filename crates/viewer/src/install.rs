@@ -26,6 +26,7 @@ const HANDLERS: [(u64, &str); 6] = [(STREAM_THUMBNAIL, "thumbnails"), (FILE_THUM
 
 pub struct Place {
     pub software: String,
+    pub low_software: String,
     pub folder: PathBuf,
     pub start_menu: PathBuf,
     pub menu: bool,
@@ -50,7 +51,7 @@ pub struct Installed {
 impl Place {
     pub fn standard() -> Result<Self> {
         let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
-        Ok(Self { software: "Software".into(), folder: Path::new(&local).join("Programs").join(NAME), start_menu: shortcut::start_menu()?, menu: true })
+        Ok(Self { software: "Software".into(), low_software: r"Software\AppDataLow\Software".into(), folder: Path::new(&local).join("Programs").join(NAME), start_menu: shortcut::start_menu()?, menu: true })
     }
 
     fn classes(&self, key: &str) -> String {
@@ -63,6 +64,11 @@ impl Place {
 
     fn own(&self) -> String {
         format!("{}\\{NAME}", self.software)
+    }
+
+    // Explorer's preview pane runs at low integrity, which can only write under AppDataLow.
+    fn own_low(&self) -> String {
+        format!("{}\\{NAME}", self.low_software)
     }
 
     fn slots_of(&self, format: &Format) -> [(String, u64); 2] {
@@ -279,11 +285,12 @@ pub fn new_formats(place: &Place) -> Result<Option<Vec<&'static str>>> {
 }
 
 pub fn field_of_view(place: &Place) -> Result<Option<u32>> {
-    read_number(&place.own(), "FieldOfView")
+    let kept = read_number(&place.own_low(), "FieldOfView")?;
+    if kept.is_some() { Ok(kept) } else { read_number(&place.own(), "FieldOfView") }
 }
 
 pub fn keep_field_of_view(place: &Place, degrees: u32) -> Result<()> {
-    write_number(&place.own(), "FieldOfView", degrees)
+    write_number(&place.own_low(), "FieldOfView", degrees)
 }
 
 pub(crate) fn checked_for_updates(place: &Place, at: SystemTime) -> Result<()> {
@@ -576,6 +583,7 @@ pub fn uninstall(place: &Place) -> Result<()> {
     remove_value(&place.registered(), NAME)?;
     shortcut::remove(&place.shortcut())?;
     remove_tree(&place.own())?;
+    remove_tree(&place.own_low())?;
     remove_tree(&place.uninstall_entry())?;
     refresh_shell();
     if place.folder.is_dir() {
@@ -596,6 +604,9 @@ mod tests {
     use std::collections::BTreeMap;
     use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, FreeLibrary, HMODULE};
     use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW};
+    use windows::Win32::Security::{CreateWellKnownSid, DuplicateTokenEx, PSID, RevertToSelf, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenImpersonation, TokenIntegrityLevel, WinLowLabelSid};
+    use windows::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetThreadToken};
     use windows::core::PWSTR;
 
     struct Sandbox {
@@ -617,7 +628,8 @@ mod tests {
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                 std::fs::write(file, name).unwrap();
             }
-            let place = Place { software: software.clone(), folder: base.join("to"), start_menu: base.join("start menu"), menu: false };
+            let low_software = format!("Software\\AppDataLow\\Software\\FocusViewerTest{name}{}", std::process::id());
+            let place = Place { software: software.clone(), low_software, folder: base.join("to"), start_menu: base.join("start menu"), menu: false };
             Self { software, base, from, place }
         }
     }
@@ -625,8 +637,46 @@ mod tests {
     impl Drop for Sandbox {
         fn drop(&mut self) {
             let _ = remove_tree(&self.software);
+            let _ = remove_tree(&self.place.low_software);
             let _ = std::fs::remove_dir_all(&self.base);
         }
+    }
+
+    fn at_low_integrity<T>(work: impl FnOnce() -> T) -> T {
+        unsafe {
+            let (mut own, mut low) = (Default::default(), Default::default());
+            OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &mut own).unwrap();
+            DuplicateTokenEx(own, TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, None, SecurityImpersonation, TokenImpersonation, &mut low).unwrap();
+            let mut label = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+            let mut size = SECURITY_MAX_SID_SIZE;
+            let label = PSID(label.as_mut_ptr().cast());
+            CreateWellKnownSid(WinLowLabelSid, None, Some(label), &mut size).unwrap();
+            let level = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: label, Attributes: SE_GROUP_INTEGRITY as u32 } };
+            SetTokenInformation(low, TokenIntegrityLevel, (&raw const level).cast(), size_of_val(&level) as u32).unwrap();
+            SetThreadToken(None, Some(low)).unwrap();
+            let result = work();
+            RevertToSelf().unwrap();
+            CloseHandle(low).unwrap();
+            CloseHandle(own).unwrap();
+            result
+        }
+    }
+
+    #[test]
+    fn the_field_of_view_can_be_kept_from_the_preview_pane() {
+        let sandbox = Sandbox::new("LowFov");
+        let place = &sandbox.place;
+        write_number(&place.own(), "FieldOfView", 60).unwrap();
+        assert_eq!(at_low_integrity(|| field_of_view(place)).unwrap(), Some(60));
+        for degrees in [90, 0] {
+            at_low_integrity(|| keep_field_of_view(place, degrees)).unwrap();
+            assert_eq!(at_low_integrity(|| field_of_view(place)).unwrap(), Some(degrees));
+            assert_eq!(field_of_view(place).unwrap(), Some(degrees));
+        }
+        remove_tree(&place.low_software).unwrap();
+        keep_field_of_view(place, 30).unwrap();
+        at_low_integrity(|| keep_field_of_view(place, 45)).unwrap();
+        assert_eq!(field_of_view(place).unwrap(), Some(45));
     }
 
     const OTHER: &str = "{F3D0F3D0-7D37-4CCC-8999-4FDDDEBC5BE6}";
@@ -1150,7 +1200,9 @@ mod tests {
         fewer.thumbnails.truncate(3);
         fewer.opening.truncate(5);
         install(from, place, &fewer).unwrap();
+        keep_field_of_view(place, 60).unwrap();
         uninstall(place).unwrap();
+        assert_eq!(field_of_view(place).unwrap(), None);
 
         let after = sandbox.snapshot();
         same(&with_values(&after), &with_values(&before));
