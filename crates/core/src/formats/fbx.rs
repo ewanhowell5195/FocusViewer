@@ -2,7 +2,7 @@ use super::builder::{Builder, Edge, Look, Part, Shape, Shift, Track, colored, ex
 use super::mesh::Corners;
 use crate::gltf::{File, TextureInfo};
 use crate::image::Feed;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use glam::{Mat4, Quat, Vec3};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -28,28 +28,9 @@ fn tint(color: ufbx::Vec4) -> [f32; 4] {
     [r, g, b, 1.0]
 }
 
-fn libraries(bytes: &[u8], builder: &mut Builder) -> Vec<u8> {
-    let mut out = Vec::new();
-    for line in bytes.split(|byte| *byte == b'\n') {
-        let Some(rest) = line.trim_ascii_start().strip_prefix(b"mtllib") else { continue };
-        let rest = String::from_utf8_lossy(rest).trim().to_string();
-        let names = if builder.find(&rest).is_some() { vec![rest.as_str()] } else { rest.split_ascii_whitespace().collect() };
-        for name in names {
-            match builder.find(name).map(crate::disk::read) {
-                Some(Ok(library)) => {
-                    out.extend(library);
-                    out.push(b'\n');
-                }
-                _ => builder.missing("The materials file", name),
-            }
-        }
-    }
-    out
-}
-
-struct Import<'a> {
+pub(super) struct Import<'a> {
     scene: &'a ufbx::Scene,
-    builder: Builder,
+    pub builder: Builder,
     obj: bool,
     linear: bool,
     images: HashMap<u32, usize>,
@@ -62,11 +43,15 @@ fn picture(texture: &ufbx::Texture) -> Option<&ufbx::Texture> {
     if texture.type_ == ufbx::TextureType::File { Some(texture) } else { texture.file_textures.iter().next().map(|file| &**file).or_else(|| texture.layers.iter().next().and_then(|layer| picture(&layer.texture))) }
 }
 
-fn used(map: &ufbx::MaterialMap) -> Option<&ufbx::Texture> {
+pub(super) fn used(map: &ufbx::MaterialMap) -> Option<&ufbx::Texture> {
     map.texture.as_ref().filter(|_| map.texture_enabled).and_then(|texture| picture(texture))
 }
 
-impl Import<'_> {
+impl<'a> Import<'a> {
+    pub fn new(scene: &'a ufbx::Scene, builder: Builder, obj: bool, linear: bool) -> Self {
+        Self { scene, builder, obj, linear, images: HashMap::new(), materials: HashMap::new(), meshes: HashMap::new(), nodes: HashMap::new() }
+    }
+
     fn image(&mut self, texture: &ufbx::Texture) -> usize {
         let id = texture.element.element_id;
         if let Some(known) = self.images.get(&id) {
@@ -91,7 +76,7 @@ impl Import<'_> {
         info
     }
 
-    fn material(&mut self, source: &ufbx::Material, painted: bool) -> usize {
+    pub fn material(&mut self, source: &ufbx::Material, painted: bool) -> usize {
         let key = (source.element.element_id, painted);
         if let Some(known) = self.materials.get(&key) {
             return *known;
@@ -197,7 +182,7 @@ impl Import<'_> {
         index
     }
 
-    fn default_material(&mut self, painted: bool) -> usize {
+    pub fn default_material(&mut self, painted: bool) -> usize {
         if let Some(known) = self.materials.get(&(u32::MAX, painted)) {
             return *known;
         }
@@ -402,49 +387,25 @@ fn lower_detail(name: &str) -> Option<String> {
     (level > 0).then(|| format!("{}_lod0", name[..at].to_ascii_lowercase()))
 }
 
-fn swatches(names: &[String]) -> String {
-    let faces = [(Vec3::Z, Vec3::X, Vec3::Y), (Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y), (Vec3::X, Vec3::NEG_Z, Vec3::Y), (Vec3::NEG_X, Vec3::Z, Vec3::Y), (Vec3::Y, Vec3::X, Vec3::NEG_Z), (Vec3::NEG_Y, Vec3::X, Vec3::Z)];
-    let mut text = String::from("vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n");
-    for (normal, ..) in faces {
-        text += &format!("vn {} {} {}\n", normal.x, normal.y, normal.z);
-    }
+pub(super) fn shown(name: &str, names: &HashSet<String>) -> bool {
+    !COLLISION.iter().any(|prefix| name.starts_with(prefix)) && lower_detail(name).is_none_or(|best| !names.contains(&best))
+}
+
+fn open(bytes: &[u8], options: ufbx::LoadOpts) -> Result<ufbx::SceneRoot> {
+    ufbx::load_memory(bytes, options).map_err(|error| anyhow!("{}", error.description))
+}
+
+pub(super) fn palette(names: &[Vec<u8>], library: &[u8]) -> Result<ufbx::SceneRoot> {
+    let mut text = b"v 0 0 0\n".to_vec();
     for (index, name) in names.iter().enumerate() {
-        let center = Vec3::Y * 0.5;
-        text += &format!("o {name}\nusemtl {name}\n");
-        for (normal, across, up) in faces {
-            for (u, v) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                let point = center + (normal + across * u + up * v) * 0.5;
-                text += &format!("v {} {} {}\n", point.x, point.y, point.z);
-            }
-        }
-        for (face, _) in faces.iter().enumerate() {
-            let corners: Vec<String> = (0..4).map(|corner| format!("{}/{}/{}", (index * 6 + face) * 4 + corner + 1, corner + 1, face + 1)).collect();
-            text += &format!("f {}\n", corners.join(" "));
-        }
+        text.extend(format!("o {index}\nusemtl ").as_bytes());
+        text.extend(name);
+        text.extend(b"\nf 1 1 1\n");
     }
-    text
+    open(&text, ufbx::LoadOpts { use_blender_pbr_material: true, file_format: FileFormat::Obj, obj_mtl_data: library.into(), ..Default::default() })
 }
 
-pub fn read_library(bytes: &[u8], folder: Option<&Path>) -> Result<File> {
-    let mut names: Vec<String> = String::from_utf8_lossy(bytes).lines().filter_map(|line| line.trim().strip_prefix("newmtl")).map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect();
-    let mut seen = HashSet::new();
-    names.retain(|name| seen.insert(name.clone()));
-    if names.is_empty() {
-        bail!("this materials file has no materials in it");
-    }
-    let mut file = load(swatches(&names).as_bytes(), bytes.to_vec(), Builder::new(folder, Mat4::IDENTITY), true)?;
-    file.swatches = names;
-    Ok(file)
-}
-
-pub fn read(bytes: &[u8], folder: Option<&Path>, obj: bool) -> Result<File> {
-    let mut builder = Builder::new(folder, Mat4::IDENTITY);
-    let library = if obj { libraries(bytes, &mut builder) } else { Vec::new() };
-    load(bytes, library, builder, obj)
-}
-
-fn load(bytes: &[u8], library: Vec<u8>, builder: Builder, obj: bool) -> Result<File> {
-    let blender = obj && [bytes, &library].iter().any(|text| text[..text.len().min(200)].windows(7).any(|word| word == b"Blender"));
+pub fn read(bytes: &[u8], folder: Option<&Path>) -> Result<File> {
     let options = ufbx::LoadOpts {
         clean_skin_weights: true,
         use_blender_pbr_material: true,
@@ -454,14 +415,13 @@ fn load(bytes: &[u8], library: Vec<u8>, builder: Builder, obj: bool) -> Result<F
         handedness_conversion_axis: ufbx::MirrorAxis::X,
         target_axes: ufbx::CoordinateAxes::right_handed_y_up(),
         target_unit_meters: 1.0,
-        file_format: if obj { FileFormat::Obj } else { FileFormat::Fbx },
-        obj_mtl_data: library.as_slice().into(),
+        file_format: FileFormat::Fbx,
         ..Default::default()
     };
-    let root = ufbx::load_memory(bytes, options).map_err(|error| anyhow!("{}", error.description))?;
+    let root = open(bytes, options)?;
     let scene: &ufbx::Scene = &root;
-    let linear = blender || matches!(scene.metadata.exporter, Exporter::BlenderBinary | Exporter::BlenderAscii);
-    let mut import = Import { scene, builder, obj, linear, images: HashMap::new(), materials: HashMap::new(), meshes: HashMap::new(), nodes: HashMap::new() };
+    let linear = matches!(scene.metadata.exporter, Exporter::BlenderBinary | Exporter::BlenderAscii);
+    let mut import = Import::new(scene, Builder::new(folder, Mat4::IDENTITY), false, linear);
 
     let mut skipped: HashSet<u32> = HashSet::new();
     for node in &scene.nodes {
@@ -478,7 +438,7 @@ fn load(bytes: &[u8], library: Vec<u8>, builder: Builder, obj: bool) -> Result<F
         }
     }
     let names: HashSet<String> = scene.nodes.iter().filter(|node| node.mesh.is_some()).map(|node| node.element.name.to_ascii_lowercase()).collect();
-    let wanted = |node: &ufbx::Node| node.visible && !skipped.contains(&node.element.typed_id) && !COLLISION.iter().any(|prefix| node.element.name.starts_with(prefix)) && lower_detail(&node.element.name).is_none_or(|best| !names.contains(&best));
+    let wanted = |node: &ufbx::Node| node.visible && !skipped.contains(&node.element.typed_id) && shown(&node.element.name, &names);
     let choosy = scene.nodes.iter().any(|node| node.mesh.is_some() && wanted(node));
     for node in &scene.nodes {
         if let Some(mesh) = node.mesh.as_ref().filter(|_| !choosy || wanted(node)) {

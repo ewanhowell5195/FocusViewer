@@ -16,7 +16,7 @@ fn hash<const N: usize>(row: &[u32; N]) -> u64 {
     mixed ^ mixed >> 32
 }
 
-fn weld<const N: usize>(rows: &[[u32; N]]) -> Welded {
+pub fn weld<const N: usize>(rows: &[[u32; N]]) -> Welded {
     let size = (rows.len() * 2).next_power_of_two().max(16);
     let mut table = vec![u32::MAX; size];
     let mut firsts = Vec::new();
@@ -48,8 +48,13 @@ pub fn weld_points(points: &[[f32; 3]]) -> Welded {
 }
 
 fn shade(points: &[[f32; 3]], vertex: &[u32], crease: f32) -> Vec<[f32; 3]> {
-    let welded = weld_points(points);
-    let (ids, count) = (vertex.par_iter().map(|vertex| welded.ids[*vertex as usize]).collect::<Vec<_>>(), welded.firsts.len());
+    let (ids, count) = if points.len() > vertex.len() {
+        let welded = weld_points(&pick(points, vertex.iter().map(|vertex| *vertex as usize)));
+        (welded.ids, welded.firsts.len())
+    } else {
+        let welded = weld_points(points);
+        (vertex.par_iter().map(|vertex| welded.ids[*vertex as usize]).collect(), welded.firsts.len())
+    };
     let faces: Vec<(Vec3, Vec3)> = vertex
         .as_chunks::<3>()
         .0

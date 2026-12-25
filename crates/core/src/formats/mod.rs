@@ -5,6 +5,7 @@ mod fbx;
 mod max;
 mod mesh;
 mod minecraft;
+mod obj;
 mod off;
 mod ply;
 mod stl;
@@ -167,9 +168,9 @@ pub fn read(bytes: Vec<u8>, path: Option<&Path>) -> Result<File> {
     let folder = path.and_then(Path::parent);
     match recognise(&bytes, &extension) {
         "glb" | "gltf" => File::parse(bytes, folder),
-        "fbx" => fbx::read(&bytes, folder, false),
-        "obj" => fbx::read(&bytes, folder, true),
-        "mtl" => fbx::read_library(&bytes, folder),
+        "fbx" => fbx::read(&bytes, folder),
+        "obj" => obj::read(bytes, folder),
+        "mtl" => obj::read_library(&bytes, folder),
         "stl" => stl::read(&bytes),
         "ply" => ply::read(&bytes),
         "dae" => collada::read(&text(&bytes), folder),

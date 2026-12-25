@@ -289,6 +289,68 @@ fn obj_geometry() {
     assert!(colors(&painted).iter().all(|color| near(color[0], 1.0) && near(color[1], 0.0)));
 }
 
+const FOLD: &str = "v 0 0 0\nv 0 1 0\nv 1 0 0\nv 0 0 1\n";
+
+fn normals_at(scene: &Scene, position: [f32; 3]) -> Vec<Vec3> {
+    let mut normals: Vec<Vec3> = scene.vertices.iter().filter(|vertex| near3(vertex.position, position)).map(|vertex| Vec3::from(vertex.normal)).collect();
+    normals.dedup_by(|a, b| a.distance(*b) < 1e-3);
+    normals
+}
+
+#[test]
+fn obj_objects_can_share_one_list_of_points() {
+    let points: String = (0..300).map(|index| format!("v {index} 0 0\nv {index} 1 0\nv {index} 0 1\n")).collect();
+    let objects: String = (0..300).map(|index| format!("o part{index}\nusemtl m{}\nf {} {} {}\n", index % 3, index * 3 + 1, index * 3 + 2, index * 3 + 3)).collect();
+    let scene = parse(points + &objects, "shared.obj");
+    assert_eq!((scene.triangles, scene.vertices.len()), (300, 900));
+    assert!(near3(scene.low, [0.0; 3]) && near3(scene.high, [299.0, 1.0, 1.0]));
+    assert_eq!(scene.batches.iter().map(|batch| batch.material).collect::<std::collections::BTreeSet<_>>().len(), 3);
+}
+
+#[test]
+fn obj_smoothing_rounds_only_the_faces_it_covers() {
+    let faces = "f 1 2 3\nf 1 4 2\n";
+    let smooth = parse(format!("{FOLD}s 1\n{faces}"), "smooth.obj");
+    assert_eq!(normals_at(&smooth, [0.0; 3]).len(), 1);
+    for off in ["off", "0"] {
+        let flat = parse(format!("{FOLD}s {off}\n{faces}"), "flat.obj");
+        assert_eq!(normals_at(&flat, [0.0; 3]).len(), 2, "s {off}");
+    }
+}
+
+#[test]
+fn obj_makes_normals_only_where_they_are_missing() {
+    let scene = parse(format!("{FOLD}vn 0 1 0\no given\nf 1//1 3//1 2//1\no made\nf 1 2 4\n"), "partly.obj");
+    assert!(normals_at(&scene, [1.0, 0.0, 0.0]).iter().all(|normal| near3(*normal, [0.0, 1.0, 0.0])));
+    assert!(normals_at(&scene, [0.0, 0.0, 1.0]).iter().all(|normal| near(normal.x.abs(), 1.0)));
+}
+
+#[test]
+fn obj_reads_zbrush_colours() {
+    let scene = parse("v 0 0 0\nv 1 0 0\nv 0 1 0\n#MRGB ffff0000ffff0000ffff0000\nf 1 2 3\n", "sculpt.obj");
+    assert!(colors(&scene).iter().all(|color| near(color[0], 1.0) && near(color[1], 0.0)));
+}
+
+#[test]
+fn obj_lines_run_on_after_a_backslash() {
+    for end in ["\n", "\r\n"] {
+        let scene = parse(format!("v 0 0 \\{end}0{end}v 1 0 0{end}v 1 1 0{end}v 0 1 0{end}f 1 2 \\{end}3 4{end}"), "continued.obj");
+        assert_eq!(scene.triangles, 2);
+    }
+}
+
+#[test]
+fn obj_polylines_draw_every_segment() {
+    let scene = parse("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nl 1 2 3 4\nl 2 4\nl 1\n", "wire.obj");
+    assert_eq!((scene.triangles, line_count(&scene)), (0, 4));
+}
+
+#[test]
+fn obj_faces_before_the_first_material_use_it() {
+    let scene = parse(format!("{FOLD}f 1 2 3\nusemtl a\nf 1 4 2\n"), "early.obj");
+    assert_eq!((scene.triangles, scene.batches.len()), (2, 1));
+}
+
 #[test]
 fn obj_skips_collision_and_lower_detail_meshes() {
     let text = "o box\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\no UCX_box\nv 0 0 5\nv 1 0 5\nv 0 1 5\nf 4 5 6\no rock_LOD0\nv 0 0 0\nv 2 0 0\nv 0 2 0\nf 7 8 9\no rock_LOD1\nv 0 0 -9\nv 1 0 -9\nv 0 1 -9\nf 10 11 12\n";
