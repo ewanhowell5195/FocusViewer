@@ -776,10 +776,7 @@ impl Viewer {
         match Model::upload(&screen.renderer.gpu, &mut scene, &quality) {
             Ok(mut model) => {
                 model.hide(&hidden_flags(&scene.names, &self.hidden));
-                scene.images = Vec::new();
-                scene.vertices = Vec::new();
-                scene.indices = Vec::new();
-                scene.skin = Vec::new();
+                scene.unload();
                 let playing = !scene.rig.clips.is_empty() || model.flips();
                 self.shown = Some(Shown { scene, model, names, vertices, clip: 0, time: 0.0, flipped: 0.0, playing });
                 self.show_title(self.shown.as_ref().map(Shown::summary));

@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use rayon::prelude::*;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -167,6 +168,42 @@ struct Shape {
     skin: Option<Vec<SkinVertex>>,
     targets: Vec<MorphTarget>,
     draco: Option<Vec<u32>>,
+}
+
+fn gather<T: Copy>(from: Cow<[T]>, kept: Option<&[u32]>) -> Vec<T> {
+    match kept {
+        Some(kept) if !from.is_empty() => kept.iter().map(|index| from[*index as usize]).collect(),
+        _ => from.into_owned(),
+    }
+}
+
+enum Held<'a> {
+    Shared(&'a Shape),
+    Own(Shape),
+}
+
+impl Held<'_> {
+    fn shape(&self) -> &Shape {
+        match self {
+            Held::Shared(shape) => shape,
+            Held::Own(shape) => shape,
+        }
+    }
+
+    fn take(self, kept: Option<&[u32]>) -> (Vec<Vertex>, Vec<SkinVertex>, Vec<MorphTarget>) {
+        match self {
+            Held::Shared(shape) => (
+                gather((&shape.vertices).into(), kept),
+                gather(shape.skin.as_deref().unwrap_or_default().into(), kept),
+                shape.targets.iter().map(|target| MorphTarget { positions: gather((&target.positions).into(), kept), normals: gather((&target.normals).into(), kept) }).collect(),
+            ),
+            Held::Own(shape) => (
+                gather(shape.vertices.into(), kept),
+                gather(shape.skin.unwrap_or_default().into(), kept),
+                shape.targets.into_iter().map(|target| MorphTarget { positions: gather(target.positions.into(), kept), normals: gather(target.normals.into(), kept) }).collect(),
+            ),
+        }
+    }
 }
 
 struct Instance<'a> {
@@ -373,8 +410,9 @@ fn to_list(mode: u32, source: Vec<u32>) -> Result<(Topology, Vec<u32>)> {
     })
 }
 
-fn build_piece(file: &File, instance: &Instance, shape: &Shape, rig: &Rig, rest: &Pose, moving: &[bool], default_material: usize) -> Result<Piece> {
+fn build_piece(file: &File, instance: &Instance, held: Held, rig: &Rig, rest: &Pose, moving: &[bool], default_material: usize) -> Result<Piece> {
     let primitive = instance.primitive;
+    let shape = held.shape();
     let count = shape.vertices.len();
     let source = match (&shape.draco, primitive.indices) {
         (Some(indices), _) => indices.clone(),
@@ -404,16 +442,11 @@ fn build_piece(file: &File, instance: &Instance, shape: &Shape, rig: &Rig, rest:
         }
         kept
     });
-    fn gather<T: Copy>(from: &[T], kept: &Option<Vec<u32>>) -> Vec<T> {
-        match kept {
-            Some(kept) if !from.is_empty() => kept.iter().map(|index| from[*index as usize]).collect(),
-            _ => from.to_vec(),
-        }
-    }
-    let mut vertices = gather(&shape.vertices, &kept);
     let skin_index = instance.skin.filter(|_| shape.skin.is_some());
-    let mut skin = if skin_index.is_some() { gather(shape.skin.as_deref().unwrap_or_default(), &kept) } else { Vec::new() };
-    let mut targets: Vec<MorphTarget> = shape.targets.iter().map(|t| MorphTarget { positions: gather(&t.positions, &kept), normals: gather(&t.normals, &kept) }).collect();
+    let (mut vertices, mut skin, mut targets) = held.take(kept.as_deref());
+    if skin_index.is_none() {
+        skin = Vec::new();
+    }
 
     let morphing = !targets.is_empty() && rig.morphing(instance.node);
     let moves = match skin_index {
@@ -425,29 +458,34 @@ fn build_piece(file: &File, instance: &Instance, shape: &Shape, rig: &Rig, rest:
         None if moves || morphing => Motion::Node(instance.node),
         _ => Motion::Still,
     };
-    let base = vertices.clone();
+    let mut base = Vec::new();
     if !targets.is_empty() {
+        base = vertices.clone();
         blend_targets(&base, &targets, &rest.weights[instance.node], &mut vertices);
     }
-    let mut posed = vertices.clone();
+    let still = motion == Motion::Still;
+    let pose = |vertex: &mut Vertex, matrix: &Mat4, normals: &Mat3| {
+        let posed = matrix.transform_point3(Vec3::from(vertex.position));
+        if still {
+            transform(vertex, matrix, normals);
+        }
+        posed
+    };
     let mut mirrored = false;
-    match skin_index {
+    let posed: Vec<Vec3> = match skin_index {
         Some(index) => {
             let joints: Vec<Mat4> = rig.skins[index].matrices(&rest.globals).collect();
-            for (vertex, skin) in posed.iter_mut().zip(&skin) {
-                let matrix = skin_matrix(skin, &joints);
-                transform(vertex, &matrix, &cofactor(&matrix));
-            }
+            let matrices = skin.iter().map(|skin| skin_matrix(skin, &joints));
+            vertices.iter_mut().zip(matrices).map(|(vertex, matrix)| pose(vertex, &matrix, &cofactor(&matrix))).collect()
         }
         None => {
             let matrix = rest.globals[instance.node] * instance.offset;
             let normals = cofactor(&matrix);
-            posed.iter_mut().for_each(|vertex| transform(vertex, &matrix, &normals));
             mirrored = matrix.determinant() < 0.0;
+            vertices.iter_mut().map(|vertex| pose(vertex, &matrix, &normals)).collect()
         }
-    }
-    if motion == Motion::Still {
-        vertices.clone_from(&posed);
+    };
+    if still {
         skin = Vec::new();
         targets = Vec::new();
         if mirrored && topology == Topology::Triangles {
@@ -467,7 +505,6 @@ fn build_piece(file: &File, instance: &Instance, shape: &Shape, rig: &Rig, rest:
         }
     }
     let see_through = vertices.iter().any(|vertex| vertex.color[3] < 65000);
-    let posed = posed.iter().map(|vertex| Vec3::from(vertex.position)).collect();
     Ok(Piece { material: primitive.material.unwrap_or(default_material), topology, motion, mirrored, vertices, skin, indices, targets, node: instance.node, posed, see_through, grounded: false })
 }
 
@@ -834,6 +871,7 @@ impl Scene {
 
         let (pieces, images) = rayon::join(|| Self::load_pieces(&file, &rig, materials.len() - 1), || Self::load_images(&file, &textures));
         let mut pieces = pieces?;
+        file.release();
         let images: Vec<Option<Pixels>> = images
             .into_iter()
             .enumerate()
@@ -883,12 +921,30 @@ impl Scene {
         Ok(scene)
     }
 
+    pub fn unload(&mut self) {
+        self.vertices = Vec::new();
+        self.skin = Vec::new();
+        self.indices = Vec::new();
+        self.images = Vec::new();
+    }
+
     fn load_pieces(file: &File, rig: &Rig, default_material: usize) -> Result<Vec<Piece>> {
         let (instances, sources) = collect_instances(file)?;
-        let shapes: Vec<Shape> = sources.par_iter().map(|primitive| load_shape(file, primitive)).collect::<Result<_>>()?;
         let rest = rig.pose(None);
         let moving = rig.moving();
-        instances.par_iter().map(|instance| build_piece(file, instance, &shapes[instance.shape], rig, &rest, &moving, default_material)).collect()
+        let mut users = vec![Vec::new(); sources.len()];
+        instances.iter().enumerate().for_each(|(at, instance)| users[instance.shape].push(at));
+        let pieces = sources.par_iter().zip(users).map(|(primitive, users)| {
+            let build = |at: usize, held: Held| Ok((at, build_piece(file, &instances[at], held, rig, &rest, &moving, default_material)?));
+            let shape = load_shape(file, primitive)?;
+            let Some((last, others)) = users.split_last() else { return Ok(Vec::new()) };
+            let mut pieces = others.par_iter().map(|at| build(*at, Held::Shared(&shape))).collect::<Result<Vec<_>>>()?;
+            pieces.push(build(*last, Held::Own(shape))?);
+            Ok(pieces)
+        });
+        let mut pieces = pieces.collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
+        pieces.sort_by_key(|(at, _)| *at);
+        Ok(pieces.into_iter().map(|(_, piece)| piece).collect())
     }
 
     fn load_images(file: &File, textures: &[Texture]) -> Vec<Option<Result<Pixels>>> {

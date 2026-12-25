@@ -454,6 +454,12 @@ impl File {
         Self { document, folder: None, bytes: Vec::new(), glb_binary: None, buffers, unpacked: HashMap::new(), made, problems, swatches: Vec::new(), gui: None }
     }
 
+    pub fn release(&mut self) {
+        self.bytes = Vec::new();
+        self.buffers = Vec::new();
+        self.unpacked = HashMap::new();
+    }
+
     pub fn sources(&self) -> Vec<PathBuf> {
         let uris = self.document.buffers.iter().map(|buffer| buffer.uri.as_deref()).chain(self.document.images.iter().map(|image| image.uri.as_deref()));
         let linked = uris.flatten().filter(|uri| !uri.starts_with("data:")).filter_map(|uri| Some(self.folder.as_ref()?.join(percent_decode(uri))));

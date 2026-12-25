@@ -1514,6 +1514,7 @@ impl Renderer {
 
 pub fn thumbnail(renderer: &mut Renderer, scene: &mut Scene, size: u32) -> Result<Vec<u8>> {
     let mut model = Model::upload(&renderer.gpu, scene, &Quality::thumbnail(scene.triangles, size))?;
+    scene.unload();
     let view = if model.gui.is_some() {
         View::gui()
     } else {
