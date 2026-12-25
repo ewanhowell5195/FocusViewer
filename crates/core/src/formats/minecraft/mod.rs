@@ -104,6 +104,6 @@ impl Assets {
 
     fn json(&mut self, path: &str) -> Option<Value> {
         let bytes = self.read(path)?;
-        serde_json::from_str(&text(&bytes)).ok()
+        serde_json::from_str(&text(bytes)).ok()
     }
 }

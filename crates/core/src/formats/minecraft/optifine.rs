@@ -184,7 +184,7 @@ impl Convert<'_> {
         ensure!(depth < DEEPEST, "the model's base ids loop or are nested too deeply");
         let mut merged = part.as_object().cloned().unwrap_or_default();
         if let Some(name) = part.get("model").and_then(Value::as_str) {
-            let found = self.place(name, "jpm").and_then(|place| self.bytes(&place)).and_then(|bytes| serde_json::from_str::<Value>(&text(&bytes)).ok());
+            let found = self.place(name, "jpm").and_then(|place| self.bytes(&place)).and_then(|bytes| serde_json::from_str::<Value>(&text(bytes)).ok());
             match found {
                 Some(Value::Object(extra)) => {
                     for (key, value) in extra {

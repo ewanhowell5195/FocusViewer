@@ -1,6 +1,7 @@
 use super::{Assets, obj, split};
 use crate::formats::builder::{Builder, Look, Part, extend, linear_color, surface};
 use crate::formats::{facing, flag, floats, number, text, triple};
+use crate::geometry::pack_normal;
 use crate::gltf::{File, GuiLight};
 use crate::image::{Pixels, decode, encode_png};
 use crate::scene::{FLIPBOOK, TICKS_PER_SECOND};
@@ -202,7 +203,7 @@ impl Strip {
 }
 
 pub fn strip(width: u32, height: u32, meta: &[u8]) -> Option<Strip> {
-    let meta: Value = serde_json::from_str(&text(meta)).ok()?;
+    let meta: Value = serde_json::from_str(&text(meta.to_vec())).ok()?;
     let animation = meta.get("animation").filter(|animation| animation.is_object())?;
     let size = Vec2::new(width as f32, height as f32);
     let frame = frame_size(size, animation);
@@ -469,7 +470,7 @@ impl Load {
             };
             let found = found.map(|(bytes, meta)| {
                 let size = decode(&bytes).ok().map(|pixels| Vec2::new(pixels.width as f32, pixels.height as f32));
-                let meta = meta.and_then(|meta| serde_json::from_str::<Value>(&text(&meta)).ok());
+                let meta = meta.and_then(|meta| serde_json::from_str::<Value>(&text(meta)).ok());
                 let image = self.builder.embedded(bytes);
                 let frame = match (size, meta.as_ref().and_then(|meta| meta.get("animation"))) {
                     (Some(size), Some(animation)) => {
@@ -744,7 +745,7 @@ impl Load {
             self.builder.missing("An OBJ model", &settings.model);
             return None;
         };
-        let model = match obj::read(&text(&bytes)) {
+        let model = match obj::read(&text(bytes)) {
             Ok(model) => model,
             Err(error) => {
                 self.builder.problems.push(format!("The OBJ model \"{}\" cannot be read: {error}", settings.model));
@@ -762,7 +763,7 @@ impl Load {
                 None => format!("assets/{namespace}/{folder}{library}"),
             };
             match self.assets.read(&file) {
-                Some(bytes) => obj::read_library(&text(&bytes), &mut materials),
+                Some(bytes) => obj::read_library(&text(bytes), &mut materials),
                 None => self.builder.missing("A material library", library),
             }
         }
@@ -818,7 +819,7 @@ impl Load {
                 for (corner, uv) in face.iter().zip(uvs) {
                     let (lit, shade) = lighting((normals * corner.normal).normalize_or_zero(), shade, gui);
                     part.positions.push(view.transform_point3(matrix.transform_point3(corner.position)).to_array());
-                    part.normals.push(lit.to_array());
+                    part.normals.push(pack_normal(lit));
                     part.shades.push(shade.to_array());
                     part.uvs.push((uv * frame).to_array());
                 }
@@ -898,7 +899,7 @@ impl Load {
             let part = parts.entry(material).or_insert_with(|| Part { material: Some(material), ..Default::default() });
             let first = part.positions.len() as u32;
             part.positions.extend(placed_corners.map(|point| point.to_array()));
-            part.normals.extend([shading.to_array(); 4]);
+            part.normals.extend([pack_normal(shading); 4]);
             part.shades.extend([shade.to_array(); 4]);
             part.uvs.extend(quad.map(|uv| [uv.x / 16.0 * frame.x, uv.y / 16.0 * frame.y]));
             let outward = (placed_corners[2] - placed_corners[0]).cross(placed_corners[1] - placed_corners[0]).dot(normal) >= 0.0;

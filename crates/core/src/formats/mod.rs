@@ -12,16 +12,17 @@ mod stl;
 mod three_mf;
 mod usd;
 mod vox;
+mod xml;
 
 pub(crate) use builder::linear_color;
 pub use minecraft::java::{Strip, strip};
 
-use crate::disk::Input;
+use crate::disk::{Input, Reader};
 use crate::gltf::File;
 use anyhow::{Context, Result, bail};
 use glam::Vec3;
 use serde_json::Value;
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 const HEAD: usize = 4096;
@@ -68,32 +69,40 @@ pub fn is_model(path: &Path) -> bool {
     path.extension().is_some_and(|extension| FORMATS.iter().any(|format| extension.eq_ignore_ascii_case(format.extension)))
 }
 
-type Archive = zip::ZipArchive<Cursor<Vec<u8>>>;
+type Archive = zip::ZipArchive<BufReader<Reader<Input>>>;
+
+fn archive(input: Input) -> Result<Archive> {
+    Ok(zip::ZipArchive::new(BufReader::new(Reader::from(input)))?)
+}
 
 fn names(archive: &Archive) -> Vec<String> {
     archive.file_names().map(|name| name.map(|name| name.into_owned()).unwrap_or_default()).collect()
 }
 
 fn unpack(archive: &mut Archive, name: &str) -> Result<Vec<u8>> {
-    let index = names(archive).iter().position(|known| known.trim_start_matches('/').eq_ignore_ascii_case(name.trim_start_matches('/'))).with_context(|| format!("\"{name}\" is missing from the file"))?;
-    let entry = archive.by_index(index)?;
-    let mut bytes = Vec::with_capacity(entry.size().min(MAX_UNPACKED) as usize);
-    entry.take(MAX_UNPACKED).read_to_end(&mut bytes)?;
+    let entry = entry(archive, name)?;
+    let mut bytes = Vec::with_capacity(entry.get_ref().size().min(MAX_UNPACKED) as usize);
+    { entry }.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-fn text(bytes: &[u8]) -> String {
+fn entry<'a>(archive: &'a mut Archive, name: &str) -> Result<std::io::Take<zip::read::ZipFile<'a, BufReader<Reader<Input>>>>> {
+    let index = names(archive).iter().position(|known| known.trim_start_matches('/').eq_ignore_ascii_case(name.trim_start_matches('/'))).with_context(|| format!("\"{name}\" is missing from the file"))?;
+    Ok(archive.by_index(index)?.take(MAX_UNPACKED))
+}
+
+fn text(bytes: Vec<u8>) -> String {
     let pairs = |order: fn([u8; 2]) -> u16| bytes[2..].as_chunks::<2>().0.iter().map(|pair| order(*pair)).collect::<Vec<u16>>();
-    match bytes {
+    match bytes[..] {
         [0xff, 0xfe, ..] => String::from_utf16_lossy(&pairs(u16::from_le_bytes)),
         [0xfe, 0xff, ..] => String::from_utf16_lossy(&pairs(u16::from_be_bytes)),
-        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
+        [0xef, 0xbb, 0xbf, ref rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
     }
 }
 
 fn json_kind(bytes: &[u8]) -> Option<&'static str> {
-    let value = minecraft::bedrock::lenient(&text(bytes))?;
+    let value = minecraft::bedrock::lenient(&text(bytes.to_vec()))?;
     if minecraft::java::recognises(&value) {
         Some("minecraft")
     } else if minecraft::bedrock::recognises(&value) {
@@ -169,8 +178,16 @@ pub fn read(input: Input, path: Option<&Path>) -> Result<File> {
     let extension = path.and_then(Path::extension).map(|extension| extension.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let folder = path.and_then(Path::parent);
     let mut kind = recognise(&input.head(HEAD)?, input.len(), &extension);
-    if kind == "glb" {
-        return File::parse(input, folder);
+    match kind {
+        "glb" => return File::parse(input, folder),
+        "obj" => return obj::read(input, folder),
+        "stl" => return stl::read(input),
+        "ply" => return ply::read(input),
+        "off" => return off::read(input),
+        "3mf" => return three_mf::read(input),
+        "dae" => return collada::read(input, folder),
+        "usd" | "usda" | "usdc" | "usdz" => return usd::read(input, path),
+        _ => {}
     }
     let bytes = input.all()?;
     if kind == "json" {
@@ -179,20 +196,13 @@ pub fn read(input: Input, path: Option<&Path>) -> Result<File> {
     match kind {
         "gltf" => File::parse(Input::Memory(bytes), folder),
         "fbx" => fbx::read(&bytes, folder),
-        "obj" => obj::read(bytes, folder),
         "mtl" => obj::read_library(&bytes, folder),
-        "stl" => stl::read(&bytes),
-        "ply" => ply::read(&bytes),
-        "dae" => collada::read(&text(&bytes), folder),
-        "3mf" => three_mf::read(bytes),
         "3ds" => max::read(&bytes, folder),
-        "off" => off::read(&bytes),
-        "usd" | "usda" | "usdc" | "usdz" => usd::read(bytes, path),
         "vox" => vox::read(&bytes),
-        "bbmodel" => bbmodel::read(&text(&bytes), folder),
-        "minecraft" => minecraft::java::read(&text(&bytes), path),
-        "optifine" => minecraft::optifine::read(&text(&bytes), path),
-        "bedrock" => minecraft::bedrock::read(&text(&bytes), path),
+        "bbmodel" => bbmodel::read(&text(bytes), folder),
+        "minecraft" => minecraft::java::read(&text(bytes), path),
+        "optifine" => minecraft::optifine::read(&text(bytes), path),
+        "bedrock" => minecraft::bedrock::read(&text(bytes), path),
         _ => bail!("this is not a kind of model that can be opened"),
     }
 }

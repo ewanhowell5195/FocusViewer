@@ -1,20 +1,39 @@
 use super::builder::{Builder, Edge, Look, Part, colored, linear_color, placed, plain, z_up};
-use super::mesh::Corners;
-use super::{Archive, names, text, unpack};
+use super::mesh::{Corners, Layer};
+use super::xml::{Tag, Tags};
+use super::{Archive, archive, entry, names, unpack};
+use crate::disk::Input;
+use crate::geometry::quantize;
 use crate::gltf::File;
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat4, Vec3, Vec4};
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
-use std::io::Cursor;
+use std::io::Read;
 use std::path::Path;
 
 const ROOT: &str = "3D/3dmodel.model";
 const DEEPEST: usize = 32;
+const NONE: u32 = u32::MAX;
+const SHAPE: &str = "focusviewer";
 
 enum Paint {
-    Colors(Vec<[f32; 4]>),
+    Colors(Vec<[u16; 4]>),
     Texture { material: usize, uvs: Vec<[f32; 2]> },
+}
+
+#[derive(Default)]
+struct Shape {
+    points: Vec<[f32; 3]>,
+    triangles: Vec<u32>,
+    paints: Vec<[u32; 4]>,
+}
+
+#[derive(Default)]
+struct Painted {
+    vertex: Vec<u32>,
+    colors: Vec<[u16; 4]>,
+    uvs: Vec<[f32; 2]>,
 }
 
 struct Object {
@@ -40,11 +59,66 @@ fn matrix(node: &Node) -> Mat4 {
     Mat4::from_cols(Vec4::new(a, b, c, 0.0), Vec4::new(d, e, f, 0.0), Vec4::new(g, h, i, 0.0), Vec4::new(x, y, z, 1.0))
 }
 
-fn color(text: &str) -> [f32; 4] {
+fn color(text: &str) -> [u16; 4] {
     let hex = text.trim().trim_start_matches('#');
     let part = |at: usize| hex.get(at..at + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()).map(|value| value as f32 / 255.0);
     let [r, g, b] = linear_color([part(0).unwrap_or(0.6), part(2).unwrap_or(0.6), part(4).unwrap_or(0.6)]);
-    [r, g, b, part(6).unwrap_or(1.0)]
+    [r, g, b, part(6).unwrap_or(1.0)].map(quantize)
+}
+
+fn values<const N: usize, T: std::str::FromStr + Copy>(tag: &Tag, names: [&[u8]; N], rest: T) -> [T; N] {
+    let mut out = [rest; N];
+    for (name, value) in tag.attributes() {
+        if let Some(at) = names.iter().position(|known| *known == name) {
+            out[at] = value.parse().unwrap_or(rest);
+        }
+    }
+    out
+}
+
+fn skim(from: impl Read) -> Result<(String, Vec<Shape>)> {
+    let mut tags = Tags::new(from)?;
+    let mut out = Vec::new();
+    let mut shapes: Vec<Shape> = Vec::new();
+    let mut spare = Vec::new();
+    let mut within = None;
+    while tags.text(if within.is_some() { &mut spare } else { &mut out })? {
+        spare.clear();
+        let tag = tags.tag()?;
+        let Some((list, shape)) = within.zip(shapes.last_mut()) else {
+            match tag.name() {
+                b"mesh" if !tag.closes() => {
+                    tag.copy_with(&mut out, &format!(" {SHAPE}=\"{}\"", shapes.len()));
+                    shapes.push(Shape::default());
+                    continue;
+                }
+                b"vertices" if tag.opens() => within = Some("vertices"),
+                b"triangles" if tag.opens() => within = Some("triangles"),
+                _ => {}
+            }
+            tag.copy(&mut out);
+            continue;
+        };
+        match tag.name() {
+            _ if tag.closes() => {
+                if tag.name() == list.as_bytes() {
+                    within = None;
+                    tag.copy(&mut out);
+                }
+            }
+            b"vertex" => shape.points.push(values(&tag, [b"x", b"y", b"z"], 0.0)),
+            b"triangle" => {
+                let [a, b, c, paint @ ..] = values(&tag, [b"v1", b"v2", b"v3", b"pid", b"p1", b"p2", b"p3"], NONE);
+                if paint != [NONE; 4] {
+                    shape.paints.resize(shape.triangles.len() / 3, [NONE; 4]);
+                    shape.paints.push(paint);
+                }
+                shape.triangles.extend([a, b, c]);
+            }
+            _ => {}
+        }
+    }
+    Ok((String::from_utf8(out).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()), shapes))
 }
 
 struct Model {
@@ -60,7 +134,7 @@ struct Model {
 impl Model {
     fn load(&mut self, path: &str, loaded: &mut Vec<String>) -> Result<Vec<(Key, Mat4)>> {
         loaded.push(path.to_string());
-        let source = text(&unpack(&mut self.archive, path)?);
+        let (source, mut shapes) = skim(entry(&mut self.archive, path)?)?;
         let document = Document::parse(&source)?;
         let mut pictures: HashMap<u32, (String, Look)> = HashMap::new();
         let mut others = Vec::new();
@@ -105,7 +179,10 @@ impl Model {
                     let mut object = Object { parts: Vec::new(), mesh: None, components: Vec::new(), support: matches!(word(&node, "type"), Some("support" | "other")) };
                     for child in node.children().filter(Node::is_element) {
                         match child.tag_name().name() {
-                            "mesh" => object.parts = self.mesh(path, &node, &child)?,
+                            "mesh" => {
+                                let shape = number::<usize>(&child, SHAPE).and_then(|at| shapes.get_mut(at)).map(std::mem::take).unwrap_or_default();
+                                object.parts = self.mesh(path, &node, shape)?;
+                            }
                             "components" => {
                                 for component in child.children().filter(|child| child.has_tag_name_local("component")) {
                                     let from = word(&component, "path").unwrap_or(path).to_string();
@@ -139,26 +216,33 @@ impl Model {
         Ok(items)
     }
 
-    fn mesh(&self, path: &str, object: &Node, mesh: &Node) -> Result<Vec<Part>> {
-        let points: Vec<[f32; 3]> = mesh.descendants().filter(|node| node.has_tag_name_local("vertex")).map(|node| ["x", "y", "z"].map(|axis| number(&node, axis).unwrap_or(0.0))).collect();
-        let whole = (number::<u32>(object, "pid"), number::<usize>(object, "pindex"));
-        let mut groups: BTreeMap<usize, Corners> = BTreeMap::new();
-        for node in mesh.descendants().filter(|node| node.has_tag_name_local("triangle")) {
-            let corners = ["v1", "v2", "v3"].map(|name| number::<u32>(&node, name).unwrap_or(u32::MAX));
-            ensure!(corners.iter().all(|corner| (*corner as usize) < points.len()), "a face uses vertices that do not exist");
-            let first = number::<usize>(&node, "p1");
-            let group = number::<u32>(&node, "pid").or(whole.0);
+    fn mesh(&self, path: &str, object: &Node, shape: Shape) -> Result<Vec<Part>> {
+        let Shape { points, triangles, paints } = shape;
+        ensure!(triangles.iter().all(|corner| (*corner as usize) < points.len()), "a face uses vertices that do not exist");
+        let whole = (number::<u32>(object, "pid"), number::<u32>(object, "pindex"));
+        let find = |group: Option<u32>| group.and_then(|group| self.paints.get(&(path.to_string(), group)));
+        if paints.is_empty() && find(whole.0).is_none() {
+            return Ok(vec![Corners { vertex: triangles, ..Default::default() }.part(&points, self.plain).0]);
+        }
+        let mut groups: BTreeMap<usize, Painted> = BTreeMap::new();
+        let known = |value: u32| Some(value).filter(|value| *value != NONE);
+        let mut last = (whole.0, find(whole.0));
+        for (at, corners) in triangles.as_chunks::<3>().0.iter().enumerate() {
+            let [group, first, second, third] = paints.get(at).copied().unwrap_or([NONE; 4]).map(known);
+            let group = group.or(whole.0);
             let spots = match first {
-                Some(first) => [Some(first), number(&node, "p2").or(Some(first)), number(&node, "p3").or(Some(first))],
+                Some(_) => [first, second.or(first), third.or(first)],
                 None => [whole.1; 3],
             };
-            let paint = group.and_then(|group| self.paints.get(&(path.to_string(), group)));
-            let (material, colors, uvs) = match paint {
+            if last.0 != group {
+                last = (group, find(group));
+            }
+            let (material, colors, uvs) = match last.1 {
                 Some(Paint::Colors(list)) => {
-                    let colors = spots.map(|spot| spot.and_then(|spot| list.get(spot)).copied().unwrap_or([0.55, 0.55, 0.55, 1.0]));
-                    (if colors.iter().any(|color| color[3] < 1.0) { self.painted_glass } else { self.painted }, Some(colors), None)
+                    let colors = spots.map(|spot| spot.and_then(|spot| list.get(spot as usize)).copied().unwrap_or_else(|| [0.55, 0.55, 0.55, 1.0].map(quantize)));
+                    (if colors.iter().any(|color| color[3] < u16::MAX) { self.painted_glass } else { self.painted }, Some(colors), None)
                 }
-                Some(Paint::Texture { material, uvs }) => (*material, None, Some(spots.map(|spot| spot.and_then(|spot| uvs.get(spot)).copied().unwrap_or_default()))),
+                Some(Paint::Texture { material, uvs }) => (*material, None, Some(spots.map(|spot| spot.and_then(|spot| uvs.get(spot as usize)).copied().unwrap_or_default()))),
                 None => (self.plain, None, None),
             };
             let group = groups.entry(material).or_default();
@@ -166,7 +250,8 @@ impl Model {
             group.colors.extend(colors.into_iter().flatten());
             group.uvs.extend(uvs.into_iter().flatten());
         }
-        Ok(groups.into_iter().map(|(material, corners)| corners.part(&points, material).0).collect())
+        drop((triangles, paints));
+        Ok(groups.into_iter().map(|(material, Painted { vertex, colors, uvs })| Corners { vertex, colors: Layer::Corners(colors), uvs: Layer::Corners(uvs), ..Default::default() }.part(&points, material).0).collect())
     }
 
     fn place(&mut self, key: &Key, matrix: Mat4, parent: usize, depth: usize) -> Result<()> {
@@ -199,8 +284,8 @@ impl Local for Node<'_, '_> {
     }
 }
 
-pub fn read(bytes: Vec<u8>) -> Result<File> {
-    let archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+pub fn read(input: Input) -> Result<File> {
+    let archive = archive(input)?;
     let names = names(&archive);
     let root = names.iter().find(|name| name.eq_ignore_ascii_case(ROOT)).or_else(|| names.iter().find(|name| name.ends_with(".model"))).context("the file has no model in it")?;
     let mut builder = Builder::new(None, z_up() * Mat4::from_scale(Vec3::splat(0.001)));

@@ -329,6 +329,17 @@ fn obj_reads_zbrush_colours() {
 }
 
 #[test]
+fn obj_faces_can_reach_points_far_apart() {
+    let points: String = (0..70_000).map(|index| format!("v {index} {} 0\n", index % 2)).collect();
+    let scene = parse(points + "f 1 2 3\nf 1 2 69999 70000\n", "far.obj");
+    assert_eq!(scene.triangles, 3);
+    let mut found: Vec<f32> = common::positions(&scene).iter().map(|point| point.x).collect();
+    found.sort_by(f32::total_cmp);
+    found.dedup();
+    assert_eq!(found, [0.0, 1.0, 2.0, 69998.0, 69999.0]);
+}
+
+#[test]
 fn obj_lines_run_on_after_a_backslash() {
     for end in ["\n", "\r\n"] {
         let scene = parse(format!("v 0 0 \\{end}0{end}v 1 0 0{end}v 1 1 0{end}v 0 1 0{end}f 1 2 \\{end}3 4{end}"), "continued.obj");

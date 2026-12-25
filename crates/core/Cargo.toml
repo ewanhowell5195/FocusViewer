@@ -9,7 +9,7 @@ build = "build/main.rs"
 anyhow.workspace = true
 basisu = "0.1"
 bcdec_rs = "0.2"
-bytemuck = "1"
+bytemuck = { version = "1", features = ["extern_crate_alloc", "min_const_generics"] }
 dot_vox = "5"
 draco-core = { version = "2.6", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
 glam.workspace = true

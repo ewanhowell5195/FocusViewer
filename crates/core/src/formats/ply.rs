@@ -1,8 +1,15 @@
 use super::builder::{Builder, Part, Shape, colored, linear, plain};
-use super::mesh::{Corners, pick, triangulate};
+use super::mesh::{Corners, Layer, triangulate};
+use crate::disk::Input;
+use crate::geometry::{pack_normal, quantize};
 use crate::gltf::File;
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat4, Vec3};
+use std::borrow::Cow;
+
+const LONGEST_HEADER: usize = 1 << 20;
+const BLOCK: usize = 1 << 20;
+const AHEAD: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -70,24 +77,44 @@ enum Encoding {
     Big,
 }
 
-struct Input<'a> {
-    bytes: &'a [u8],
+struct Values<'a> {
+    input: &'a Input,
+    start: usize,
+    block: Cow<'a, [u8]>,
     at: usize,
     encoding: Encoding,
 }
 
-impl Input<'_> {
+impl Values<'_> {
+    fn left(&self) -> usize {
+        self.input.len() - self.start - self.at
+    }
+
+    fn fill(&mut self) -> Result<()> {
+        if self.block.len() - self.at < AHEAD && self.start + self.block.len() < self.input.len() {
+            self.start += self.at;
+            self.at = 0;
+            self.block = self.input.part(self.start, BLOCK.min(self.input.len() - self.start))?;
+        }
+        Ok(())
+    }
+
     fn next(&mut self, kind: Kind) -> Result<f64> {
+        self.fill()?;
         if self.encoding == Encoding::Ascii {
-            let rest = &self.bytes[self.at..];
-            let start = rest.iter().position(|byte| !byte.is_ascii_whitespace()).context("the file is cut short")?;
-            let length = rest[start..].iter().position(u8::is_ascii_whitespace).unwrap_or(rest.len() - start);
-            self.at += start + length;
-            return std::str::from_utf8(&rest[start..start + length])?.parse().context("a value is not a number");
+            while self.block.get(self.at).is_some_and(u8::is_ascii_whitespace) {
+                self.at += 1;
+                self.fill()?;
+            }
+            let rest = &self.block[self.at..];
+            ensure!(!rest.is_empty(), "the file is cut short");
+            let length = rest.iter().position(u8::is_ascii_whitespace).unwrap_or(rest.len());
+            self.at += length;
+            return std::str::from_utf8(&rest[..length])?.parse().context("a value is not a number");
         }
         let size = kind.size();
         let mut raw = [0u8; 8];
-        raw[..size].copy_from_slice(self.bytes.get(self.at..self.at + size).context("the file is cut short")?);
+        raw[..size].copy_from_slice(self.block.get(self.at..self.at + size).context("the file is cut short")?);
         self.at += size;
         if self.encoding == Encoding::Big {
             raw[..size].reverse();
@@ -135,13 +162,13 @@ fn header(bytes: &[u8]) -> Result<(Encoding, Vec<Element>, usize)> {
 #[derive(Default)]
 struct Vertices {
     positions: Vec<[f32; 3]>,
-    normals: Vec<[f32; 3]>,
-    colors: Vec<[f32; 4]>,
+    normals: Vec<u32>,
+    colors: Vec<[u16; 4]>,
 }
 
 const SPLAT_BAND: f32 = 0.282_094_8;
 
-fn read_vertices(input: &mut Input, element: &Element) -> Result<Vertices> {
+fn read_vertices(input: &mut Values, element: &Element) -> Result<Vertices> {
     let find = |names: &[&str]| element.properties.iter().position(|property| property.count.is_none() && names.contains(&property.name.as_str()));
     let place = [find(&["x"]), find(&["y"]), find(&["z"])];
     let normal = [find(&["nx", "normal_x"]), find(&["ny", "normal_y"]), find(&["nz", "normal_z"])];
@@ -150,7 +177,10 @@ fn read_vertices(input: &mut Input, element: &Element) -> Result<Vertices> {
     let grey = find(&["intensity", "gray", "grey"]);
     let splat = [find(&["f_dc_0"]), find(&["f_dc_1"]), find(&["f_dc_2"])];
     ensure!(place.iter().all(Option::is_some), "the vertices have no positions");
-    let mut out = Vertices::default();
+    let room = |wanted: bool| if wanted { element.count.min(input.left()) } else { 0 };
+    let has_normals = normal.iter().all(Option::is_some);
+    let has_colors = color.iter().all(Option::is_some) || splat.iter().all(Option::is_some) || grey.is_some();
+    let mut out = Vertices { positions: Vec::with_capacity(room(true)), normals: Vec::with_capacity(room(has_normals)), colors: Vec::with_capacity(room(has_colors)) };
     let mut row = vec![0.0f64; element.properties.len()];
     for _ in 0..element.count {
         for (value, property) in row.iter_mut().zip(&element.properties) {
@@ -166,20 +196,20 @@ fn read_vertices(input: &mut Input, element: &Element) -> Result<Vertices> {
         let three = |slots: [Option<usize>; 3]| slots.map(|slot| row[slot.unwrap_or(0)] as f32);
         let tint = |slot: usize| linear((row[slot] / element.properties[slot].kind.full()) as f32);
         out.positions.push(three(place));
-        if normal.iter().all(Option::is_some) {
-            out.normals.push(three(normal));
+        if has_normals {
+            out.normals.push(pack_normal(three(normal)));
         }
         if let [Some(r), Some(g), Some(b)] = color {
-            out.colors.push([tint(r), tint(g), tint(b), alpha.map_or(1.0, |slot| (row[slot] / element.properties[slot].kind.full()) as f32)]);
+            out.colors.push([tint(r), tint(g), tint(b), alpha.map_or(1.0, |slot| (row[slot] / element.properties[slot].kind.full()) as f32)].map(quantize));
         } else if splat.iter().all(Option::is_some) {
             let [r, g, b] = three(splat).map(|value| linear((0.5 + SPLAT_BAND * value).clamp(0.0, 1.0)));
-            out.colors.push([r, g, b, 1.0]);
+            out.colors.push([r, g, b, 1.0].map(quantize));
         } else if let Some(grey) = grey {
-            out.colors.push([tint(grey), tint(grey), tint(grey), 1.0]);
+            out.colors.push([tint(grey), tint(grey), tint(grey), 1.0].map(quantize));
         }
     }
-    if out.normals.iter().all(|normal| *normal == [0.0; 3]) {
-        out.normals.clear();
+    if out.normals.iter().all(|normal| *normal == 0) {
+        out.normals = Vec::new();
     }
     Ok(out)
 }
@@ -187,12 +217,12 @@ fn read_vertices(input: &mut Input, element: &Element) -> Result<Vertices> {
 #[derive(Default)]
 struct Faces {
     indices: Vec<u32>,
-    colors: Vec<[f32; 4]>,
+    colors: Vec<[u16; 4]>,
 }
 
-fn read_faces(input: &mut Input, element: &Element, points: &[[f32; 3]], strips: bool) -> Result<Faces> {
-    let mut out = Faces::default();
-    let mut ring: Vec<u32> = Vec::new();
+fn read_faces(input: &mut Values, element: &Element, points: &[[f32; 3]], strips: bool) -> Result<Faces> {
+    let mut out = Faces { indices: Vec::with_capacity(element.count.saturating_mul(3).min(input.left())), colors: Vec::new() };
+    let (mut ring, mut outline): (Vec<u32>, Vec<Vec3>) = Default::default();
     for _ in 0..element.count {
         ring.clear();
         let mut color = None;
@@ -209,7 +239,7 @@ fn read_faces(input: &mut Input, element: &Element, points: &[[f32; 3]], strips:
                 continue;
             };
             let count = input.next(count)?;
-            ensure!(count >= 0.0 && count < input.bytes.len() as f64, "a face has an impossible number of corners");
+            ensure!(count >= 0.0 && count < input.input.len() as f64, "a face has an impossible number of corners");
             for _ in 0..count as usize {
                 let value = input.next(property.kind)?;
                 if matches!(property.name.as_str(), "vertex_indices" | "vertex_index") {
@@ -224,19 +254,20 @@ fn read_faces(input: &mut Input, element: &Element, points: &[[f32; 3]], strips:
             continue;
         }
         ensure!(ring.iter().all(|index| (*index as usize) < points.len()), "a face uses vertices that do not exist");
-        let outline: Vec<Vec3> = ring.iter().map(|index| Vec3::from(points[*index as usize])).collect();
+        outline.clear();
+        outline.extend(ring.iter().map(|index| Vec3::from(points[*index as usize])));
         triangulate(&outline, |triangle| {
             out.indices.extend(triangle.map(|corner| ring[corner]));
-            out.colors.extend(color);
+            out.colors.extend(color.map(|color| color.map(quantize)));
         });
     }
     ensure!(out.indices.iter().all(|index| (*index as usize) < points.len()), "a face uses vertices that do not exist");
     Ok(out)
 }
 
-pub fn read(bytes: &[u8]) -> Result<File> {
-    let (encoding, elements, at) = header(bytes)?;
-    let mut input = Input { bytes, at, encoding };
+pub fn read(input: Input) -> Result<File> {
+    let (encoding, elements, start) = header(&input.head(LONGEST_HEADER)?)?;
+    let mut input = Values { input: &input, start, block: Cow::default(), at: 0, encoding };
     let mut vertices = Vertices::default();
     let mut faces = Faces::default();
     for element in &elements {
@@ -258,9 +289,8 @@ pub fn read(bytes: &[u8]) -> Result<File> {
     } else if !normals.is_empty() && faces.colors.is_empty() {
         Part { positions, normals, colors, indices: triangles, material: Some(material), ..Default::default() }
     } else {
-        let source = || triangles.iter().map(|index| *index as usize);
-        let colors = if faces.colors.is_empty() { pick(&colors, source()) } else { (0..triangles.len()).map(|corner| faces.colors[corner / 3]).collect() };
-        Corners { normals: pick(&normals, source()), colors, vertex: triangles, ..Default::default() }.part(&positions, material).0
+        let colors = if faces.colors.is_empty() { Layer::Points(colors.into()) } else { Layer::Faces(faces.colors) };
+        Corners { normals: Layer::Points(normals.into()), colors, vertex: triangles, ..Default::default() }.part(&positions, material).0
     };
     builder.show(0, vec![part]);
     Ok(builder.finish())

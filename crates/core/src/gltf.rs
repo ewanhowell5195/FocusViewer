@@ -1,4 +1,5 @@
 use crate::disk::Input;
+use crate::geometry::unpack;
 use crate::image::{self, Coverage, Pixels, Share, Source};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytemuck::{NoUninit, cast_slice};
@@ -321,6 +322,8 @@ pub enum GuiLight {
     World,
 }
 
+pub const PACKED: u32 = u32::MAX;
+
 pub trait Rows: Send + Sync {
     fn bytes(&self) -> &[u8];
 }
@@ -415,7 +418,7 @@ fn component_size(component: u32) -> Result<usize> {
     Ok(match component {
         5120 | 5121 => 1,
         5122 | 5123 => 2,
-        5125 | 5126 => 4,
+        5125 | 5126 | PACKED => 4,
         other => bail!("unknown component type {other}"),
     })
 }
@@ -531,12 +534,17 @@ impl File {
     }
 
     fn part(&self, buffer: usize, offset: usize, length: usize) -> Result<Cow<'_, [u8]>> {
+        let (input, start) = self.place(buffer, offset, length)?;
+        Ok(input.part(start, length)?)
+    }
+
+    fn place(&self, buffer: usize, offset: usize, length: usize) -> Result<(&Input, usize)> {
         match self.buffers.get(buffer) {
-            Some(Some(input)) => Ok(input.part(offset, length)?),
+            Some(Some(input)) => Ok((input, offset)),
             Some(None) if buffer == 0 => {
                 let (start, size) = self.glb_binary.context("the model's binary data is missing")?;
                 ensure!(offset.checked_add(length).is_some_and(|end| end <= size), "the binary data is cut short");
-                Ok(self.input.part(start + offset, length)?)
+                Ok((&self.input, start + offset))
             }
             _ => Err(anyhow!("buffer {buffer} is missing")),
         }
@@ -672,6 +680,12 @@ impl File {
         if accessor.buffer_view.is_none() {
             (0..self.checked_count(index)?).for_each(|i| each(i, std::array::from_fn(|c| if c < present { 0.0 } else { fill[c] })));
         }
+        if component == PACKED {
+            return self.visit(index, |i, bytes| {
+                let direction = unpack(read_uint(bytes, component)).0.to_array();
+                each(i, std::array::from_fn(|c| direction.get(c).copied().unwrap_or(fill[c])));
+            });
+        }
         self.visit(index, |i, bytes| {
             let mut row = fill;
             for c in 0..present {
@@ -733,16 +747,20 @@ impl File {
     }
 
     pub fn image(&self, index: usize, limit: Option<u32>, share: &Share) -> Result<(Pixels, Option<Coverage>)> {
-        if self.made.is_empty() { image::decode_within(&self.image_bytes(&self.document.images[index])?, limit, share) } else { image::produce_within(&self.made, index, limit, share) }
-    }
-
-    fn image_bytes(&self, image: &Image) -> Result<Bytes<'_>> {
+        if !self.made.is_empty() {
+            return image::produce_within(&self.made, index, limit, share);
+        }
+        let image = &self.document.images[index];
         match (image.buffer_view, &image.uri) {
-            (Some(view), _) => self.view(view, None),
-            (None, Some(uri)) => Ok(Bytes::Part(match Self::embedded(uri)? {
-                Some(bytes) => bytes.into(),
-                None => self.linked(uri, |path| std::fs::read(path))?.into(),
-            })),
+            (Some(index), _) => {
+                let view = self.document.buffer_views.get(index).with_context(|| format!("buffer view {index} is missing"))?;
+                let (input, start) = self.place(view.buffer, view.byte_offset, view.byte_length)?;
+                image::decode_from(input.window(start, view.byte_length)?, limit, share)
+            }
+            (None, Some(uri)) => match Self::embedded(uri)? {
+                Some(bytes) => image::decode_within(&bytes, limit, share),
+                None => image::decode_from(self.linked(uri, Input::disk)?.into(), limit, share),
+            },
             _ => Err(anyhow!("an image has no data")),
         }
     }

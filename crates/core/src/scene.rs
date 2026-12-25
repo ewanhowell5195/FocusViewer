@@ -1,6 +1,6 @@
 use crate::disk::Input;
 use crate::formats;
-use crate::geometry::{Geometry, Indices, Kind, SkinVertex, Span, pack, unpack};
+use crate::geometry::{Geometry, Indices, Kind, SkinVertex, Span, pack, quantize, unpack};
 use crate::gltf::{self, DracoMesh, File, GuiLight, Primitive, TextureInfo};
 use crate::image::{Budget, Coverage, Pixels};
 use crate::render::{texture_limit, upload_texture};
@@ -243,10 +243,6 @@ fn swatch(material: usize, see_through: bool) -> Piece {
     geometry.count = geometry.positions.len();
     geometry.indices = Indices::new(indices, 3, geometry.count);
     Piece { material, topology: Topology::Triangles, motion: Motion::Still, mirrored: false, geometry, targets: Vec::new(), node: 0, posed: Vec::new(), see_through, grounded: false }
-}
-
-fn quantize(value: f32) -> u16 {
-    (value.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
 }
 
 fn shape_key(primitive: &Primitive) -> ShapeKey {

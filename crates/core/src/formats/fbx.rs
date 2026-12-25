@@ -1,5 +1,6 @@
 use super::builder::{Builder, Edge, Look, Part, Shape, Shift, Track, colored, extend, guess_cutout, linear_color, moved, plain, shift_uv, surface};
-use super::mesh::Corners;
+use super::mesh::{Corners, Layer, Links};
+use crate::geometry::{pack_normal, quantize};
 use crate::gltf::{File, TextureInfo};
 use crate::image::Feed;
 use anyhow::{Result, anyhow};
@@ -223,6 +224,8 @@ impl<'a> Import<'a> {
         let creased = mesh.generated_normals && mesh.face_smoothing.is_empty() && mesh.edge_smoothing.is_empty();
         let points: Vec<[f32; 3]> = mesh.vertices.iter().map(|vertex| vector(*vertex).to_array()).collect();
 
+        let normals: Vec<u32> = if mesh.vertex_normal.exists && !creased { mesh.vertex_normal.values.iter().map(|normal| pack_normal(vector(*normal))).collect() } else { Vec::new() };
+        let uvs: Vec<[f32; 2]> = if mesh.vertex_uv.exists { mesh.vertex_uv.values.iter().map(|uv| [uv.x as f32, 1.0 - uv.y as f32]).collect() } else { Vec::new() };
         let mut parts = Vec::new();
         let mut room = vec![0u32; mesh.max_face_triangles * 3];
         for part in &mesh.material_parts {
@@ -250,11 +253,12 @@ impl<'a> Import<'a> {
                 }
             }
             let vertex = |corner: &u32| mesh.vertex_indices[*corner as usize];
+            let linked = |indices: &[u32]| Links::Own(corners.iter().map(|corner| indices[*corner as usize]).collect());
             let source = Corners {
                 vertex: corners.iter().map(vertex).collect(),
-                normals: if mesh.vertex_normal.exists && !creased { corners.iter().map(|corner| vector(mesh.vertex_normal[*corner as usize]).to_array()).collect() } else { Vec::new() },
-                uvs: if mesh.vertex_uv.exists { corners.iter().map(|corner| mesh.vertex_uv[*corner as usize]).map(|uv| [uv.x as f32, 1.0 - uv.y as f32]).collect() } else { Vec::new() },
-                colors: if painted { corners.iter().map(|corner| tint(colors[*corner as usize])).collect() } else { Vec::new() },
+                normals: if normals.is_empty() { Layer::None } else { Layer::Linked { list: normals.as_slice().into(), links: linked(&mesh.vertex_normal.indices), rest: 0 } },
+                uvs: if uvs.is_empty() { Layer::None } else { Layer::Linked { list: uvs.as_slice().into(), links: linked(&mesh.vertex_uv.indices), rest: [0.0; 2] } },
+                colors: if painted { Layer::Corners(corners.iter().map(|corner| tint(colors[*corner as usize]).map(quantize)).collect()) } else { Layer::None },
             };
             let (mut out, from) = source.part(&points, material);
             out.targets = shapes.iter().map(|shape| Shift { positions: from.iter().map(|vertex| shape[*vertex as usize].to_array()).collect(), normals: Vec::new() }).collect();

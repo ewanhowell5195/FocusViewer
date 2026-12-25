@@ -1,12 +1,17 @@
 use super::builder::{Builder, Look, Part, Shape, Shift, Track, guess_cutout, linear_color, moved, placed, plain, sheared, surface, z_up};
-use super::mesh::{Corners, strongest, triangulate};
+use super::mesh::{Corners, Layer, Links, strongest, triangulate};
+use super::xml::Tags;
+use crate::disk::{Input, Reader};
+use crate::geometry::{pack_normal, quantize};
 use crate::gltf::{File, Material, Node as Placed, percent_decode};
 use crate::image::Feed;
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
 use roxmltree::{Document, Node};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::FRAC_PI_2;
+use std::io::Read;
 use std::path::Path;
 
 const DEEPEST: usize = 128;
@@ -32,8 +37,49 @@ fn numbers(node: Xml) -> Vec<f32> {
     node.text().unwrap_or_default().split_ascii_whitespace().map(|word| word.parse().unwrap_or(0.0)).collect()
 }
 
-fn whole(node: Xml) -> Vec<u32> {
-    node.text().unwrap_or_default().split_ascii_whitespace().map(|word| word.parse().unwrap_or(u32::MAX)).collect()
+#[derive(Default)]
+struct Lists {
+    floats: Vec<Vec<f32>>,
+    whole: Vec<Vec<u32>>,
+}
+
+impl Lists {
+    fn skim(from: impl Read) -> Result<(String, Self)> {
+        let mut tags = Tags::new(from)?;
+        let mut lists = Self::default();
+        let mut out = Vec::new();
+        while tags.text(&mut out)? {
+            let tag = tags.tag()?;
+            tag.copy(&mut out);
+            let place = match tag.name() {
+                b"float_array" if tag.opens() => {
+                    let mut list = Vec::new();
+                    tags.words(|word| list.push(word.parse().unwrap_or(0.0)))?;
+                    list.shrink_to_fit();
+                    lists.floats.push(list);
+                    lists.floats.len() - 1
+                }
+                b"p" | b"v" | b"vcount" if tag.opens() => {
+                    let mut list = Vec::new();
+                    tags.words(|word| list.push(word.parse().unwrap_or(u32::MAX)))?;
+                    list.shrink_to_fit();
+                    lists.whole.push(list);
+                    lists.whole.len() - 1
+                }
+                _ => continue,
+            };
+            out.extend_from_slice(place.to_string().as_bytes());
+        }
+        Ok((String::from_utf8(out).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()), lists))
+    }
+
+    fn floats(&self, node: Xml) -> &[f32] {
+        node.text().and_then(|place| self.floats.get(place.parse::<usize>().ok()?)).map_or(&[], Vec::as_slice)
+    }
+
+    fn whole(&self, node: Xml) -> &[u32] {
+        node.text().and_then(|place| self.whole.get(place.parse::<usize>().ok()?)).map_or(&[], Vec::as_slice)
+    }
 }
 
 fn reference<'a>(node: Xml<'a>, name: &str) -> &'a str {
@@ -41,12 +87,20 @@ fn reference<'a>(node: Xml<'a>, name: &str) -> &'a str {
 }
 
 struct Source<'a> {
-    floats: Vec<f32>,
+    floats: &'a [f32],
     names: Vec<&'a str>,
     stride: usize,
 }
 
-impl Source<'_> {
+impl<'a> Source<'a> {
+    fn rows<const N: usize, T>(&self, turn: impl Fn([f32; N]) -> T) -> Vec<T> {
+        (0..self.count() as u32).filter_map(|index| self.row(index)).map(turn).collect()
+    }
+
+    fn triples(&self) -> Cow<'a, [[f32; 3]]> {
+        if self.stride == 3 { self.floats.as_chunks::<3>().0.into() } else { self.rows(|normal| normal).into() }
+    }
+
     fn row<const N: usize>(&self, index: u32) -> Option<[f32; N]> {
         let start = (index as usize).checked_mul(self.stride)?;
         let row = self.floats.get(start..start + self.stride)?;
@@ -60,12 +114,12 @@ impl Source<'_> {
 
 struct Group<'a> {
     symbol: &'a str,
-    corners: Corners,
+    corners: Corners<'a>,
     lines: Vec<u32>,
 }
 
 struct Mesh<'a> {
-    points: Vec<[f32; 3]>,
+    points: Cow<'a, [[f32; 3]]>,
     groups: Vec<Group<'a>>,
 }
 
@@ -156,6 +210,7 @@ fn slots(kind: &str, member: &str) -> Vec<usize> {
 
 struct Import<'a> {
     builder: Builder,
+    lists: &'a Lists,
     root: Xml<'a>,
     ids: HashMap<&'a str, Xml<'a>>,
     sids: HashMap<&'a str, usize>,
@@ -171,7 +226,7 @@ impl<'a> Import<'a> {
     fn source(&self, id: &str) -> Option<Source<'a>> {
         let node = *self.ids.get(id)?;
         let stride = at(node, &["technique_common", "accessor"]).and_then(|accessor| accessor.attribute("stride")?.parse().ok()).unwrap_or(1).max(1);
-        let floats = one(node, "float_array").map(numbers).unwrap_or_default();
+        let floats = one(node, "float_array").map(|node| self.lists.floats(node)).unwrap_or_default();
         let names = node.children().find(|child| matches!(child.tag_name().name(), "Name_array" | "IDREF_array")).and_then(|child| child.text()).map(|text| text.split_ascii_whitespace().collect()).unwrap_or_default();
         Some(Source { floats, names, stride })
     }
@@ -185,7 +240,7 @@ impl<'a> Import<'a> {
         let node = one(*self.ids.get(id)?, "mesh")?;
         let vertices = one(node, "vertices")?;
         let points = self.input(vertices, "POSITION")?;
-        let mut out = Mesh { points: (0..points.count() as u32).filter_map(|index| points.row(index)).collect(), groups: Vec::new() };
+        let mut out = Mesh { points: points.triples(), groups: Vec::new() };
         for shape in node.children().filter(|child| child.is_element()) {
             let kind = shape.tag_name().name();
             if !matches!(kind, "triangles" | "polylist" | "polygons" | "trifans" | "tristrips" | "lines" | "linestrips") {
@@ -201,58 +256,75 @@ impl<'a> Import<'a> {
             let Some((place, ..)) = inputs.iter().find(|(name, ..)| *name == "VERTEX").map(|(_, offset, _)| (*offset, ())) else { continue };
             let (normals, uvs, colors) = (find("NORMAL"), find("TEXCOORD"), find("COLOR"));
             let mut group = Group { symbol: shape.attribute("material").unwrap_or_default(), corners: Corners::default(), lines: Vec::new() };
-            let counts = one(shape, "vcount").map(whole);
-            for list in shape.children().filter(|child| matches!(child.tag_name().name(), "p" | "ph")) {
-                let list = if list.tag_name().name() == "ph" { one(list, "p")? } else { list };
-                let indices = whole(list);
+            let counts = one(shape, "vcount").map(|node| self.lists.whole(node)).unwrap_or_default();
+            let lists: Vec<&[u32]> = shape.children().filter_map(|child| if child.tag_name().name() == "ph" { one(child, "p") } else { Some(child).filter(|child| child.tag_name().name() == "p") }).map(|list| self.lists.whole(list)).collect();
+            let inside = |index: u32| (index as usize) < out.points.len();
+            let offsets = [&normals, &uvs, &colors].map(|layer| layer.as_ref().map(|(offset, _)| *offset));
+            let mut links: [Links; 3] = std::array::from_fn(|_| Links::Own(Vec::new()));
+            let straight = match lists[..] {
+                [list] if kind == "triangles" => Some(&list[..list.len() / step / 3 * 3 * step]).filter(|list| list.iter().skip(place).step_by(step).all(|index| inside(*index))),
+                _ => None,
+            };
+            if let Some(rows) = straight {
+                group.corners.vertex = rows.iter().skip(place).step_by(step).copied().collect();
+                links = offsets.map(|offset| Links::Column { rows, width: step, column: offset.unwrap_or(0) });
+            }
+            for indices in lists.iter().copied().filter(|_| straight.is_none()) {
                 let total = indices.len() / step;
-                let mut rings: Vec<Vec<usize>> = Vec::new();
+                let vertex = |corner: usize| indices[corner * step + place];
+                let mut outline: Vec<Vec3> = Vec::new();
+                let mut add = |ring: &[usize]| {
+                    if !ring.iter().all(|corner| inside(vertex(*corner))) {
+                        return;
+                    }
+                    outline.clear();
+                    outline.extend(ring.iter().map(|corner| Vec3::from(out.points[vertex(*corner) as usize])));
+                    triangulate(&outline, |triangle| {
+                        for corner in triangle.map(|corner| ring[corner]) {
+                            group.corners.vertex.push(vertex(corner));
+                            for (links, offset) in links.iter_mut().zip(offsets) {
+                                if let (Links::Own(links), Some(offset)) = (links, offset) {
+                                    links.push(indices[corner * step + offset]);
+                                }
+                            }
+                        }
+                    });
+                };
                 match kind {
-                    "triangles" => rings.extend((0..total / 3).map(|i| vec![i * 3, i * 3 + 1, i * 3 + 2])),
+                    "triangles" => (0..total / 3).for_each(|i| add(&[i * 3, i * 3 + 1, i * 3 + 2])),
                     "polylist" => {
-                        let mut start = 0usize;
-                        for count in counts.iter().flatten() {
+                        let (mut start, mut ring) = (0usize, Vec::new());
+                        for count in counts {
                             let end = start.saturating_add(*count as usize);
                             if end > total {
                                 break;
                             }
-                            rings.push((start..end).collect());
+                            ring.clear();
+                            ring.extend(start..end);
+                            add(&ring);
                             start = end;
                         }
                     }
-                    "polygons" => rings.push((0..total).collect()),
-                    "trifans" => rings.extend((2..total).map(|i| vec![0, i - 1, i])),
-                    "tristrips" => rings.extend((2..total).map(|i| if i % 2 == 0 { vec![i - 2, i - 1, i] } else { vec![i - 1, i - 2, i] })),
-                    _ => {
-                        let vertex = |corner: usize| indices[corner * step + place];
-                        let pairs: Vec<[u32; 2]> = if kind == "lines" { (0..total / 2).map(|i| [vertex(i * 2), vertex(i * 2 + 1)]).collect() } else { (1..total).map(|i| [vertex(i - 1), vertex(i)]).collect() };
-                        group.lines.extend(pairs.into_iter().filter(|pair| pair.iter().all(|index| (*index as usize) < out.points.len())).flatten());
-                    }
+                    "polygons" => add(&(0..total).collect::<Vec<_>>()),
+                    "trifans" => (2..total).for_each(|i| add(&[0, i - 1, i])),
+                    "tristrips" => (2..total).for_each(|i| add(&if i % 2 == 0 { [i - 2, i - 1, i] } else { [i - 1, i - 2, i] })),
+                    "lines" => group.lines.extend((0..total / 2).map(|i| [vertex(i * 2), vertex(i * 2 + 1)]).filter(|pair| pair.iter().all(|index| inside(*index))).flatten()),
+                    _ => group.lines.extend((1..total).map(|i| [vertex(i - 1), vertex(i)]).filter(|pair| pair.iter().all(|index| inside(*index))).flatten()),
                 }
-                for ring in rings {
-                    let vertex = |corner: usize| indices[corner * step + place];
-                    if ring.iter().any(|corner| vertex(*corner) as usize >= out.points.len()) {
-                        continue;
-                    }
-                    let outline: Vec<Vec3> = ring.iter().map(|corner| Vec3::from(out.points[vertex(*corner) as usize])).collect();
-                    triangulate(&outline, |triangle| {
-                        for corner in triangle.map(|corner| ring[corner]) {
-                            group.corners.vertex.push(vertex(corner));
-                            if let Some((offset, source)) = &normals {
-                                group.corners.normals.push(source.row(indices[corner * step + offset]).unwrap_or_default());
-                            }
-                            if let Some((offset, source)) = &uvs {
-                                let [u, v] = source.row::<2>(indices[corner * step + offset]).unwrap_or_default();
-                                group.corners.uvs.push([u, 1.0 - v]);
-                            }
-                            if let Some((offset, source)) = &colors {
-                                let [r, g, b, a] = source.row(indices[corner * step + offset]).unwrap_or([1.0; 4]);
-                                let [r, g, b] = linear_color([r, g, b]);
-                                group.corners.colors.push([r, g, b, a]);
-                            }
-                        }
-                    });
-                }
+            }
+            let [normal_links, uv_links, color_links] = links;
+            if let Some((_, source)) = &normals {
+                group.corners.normals = Layer::Linked { list: source.rows(|normal: [f32; 3]| pack_normal(normal)).into(), links: normal_links, rest: 0 };
+            }
+            if let Some((_, source)) = &uvs {
+                group.corners.uvs = Layer::Linked { list: source.rows(|[u, v]| [u, 1.0 - v]).into(), links: uv_links, rest: [0.0, 1.0] };
+            }
+            if let Some((_, source)) = &colors {
+                let tint = |[r, g, b, a]: [f32; 4]| {
+                    let [r, g, b] = linear_color([r, g, b]);
+                    [r, g, b, a].map(quantize)
+                };
+                group.corners.colors = Layer::Linked { list: source.rows(tint).into(), links: color_links, rest: [u16::MAX; 4] };
             }
             out.groups.push(group);
         }
@@ -268,13 +340,13 @@ impl<'a> Import<'a> {
         let (joint, weight) = (offset("JOINT")?, offset("WEIGHT")?);
         let step = all(list, "input").filter_map(|input| input.attribute("offset")?.parse::<usize>().ok()).max()? + 1;
         let values = self.input(list, "WEIGHT")?.floats;
-        let indices = whole(one(list, "v")?);
+        let indices = self.lists.whole(one(list, "v")?);
         let spare = names.len() as u16;
         let mut start = 0usize;
-        let weights = whole(one(list, "vcount")?)
-            .into_iter()
+        let weights = self.lists.whole(one(list, "vcount")?)
+            .iter()
             .map(|count| {
-                let end = start.saturating_add(count as usize);
+                let end = start.saturating_add(*count as usize);
                 let pairs = (start..end.min(indices.len() / step)).map(|i| (indices[i * step + joint], indices[i * step + weight])).filter(|(joint, _)| (*joint as usize) < names.len()).map(|(joint, weight)| (joint as u16, values.get(weight as usize).copied().unwrap_or(0.0))).collect();
                 start = end;
                 strongest(pairs, spare)
@@ -371,7 +443,7 @@ impl<'a> Import<'a> {
             } else {
                 let node = one(*controller, "morph")?;
                 let targets = one(node, "targets")?;
-                morph = Some((node.attribute("method") == Some("RELATIVE"), self.input(targets, "MORPH_TARGET")?.names, self.input(targets, "MORPH_WEIGHT").map(|weights| weights.floats).unwrap_or_default()));
+                morph = Some((node.attribute("method") == Some("RELATIVE"), self.input(targets, "MORPH_TARGET")?.names, self.input(targets, "MORPH_WEIGHT").map(|weights| weights.floats.to_vec()).unwrap_or_default()));
                 geometry = reference(node, "source");
             }
         }
@@ -464,8 +536,8 @@ impl<'a> Import<'a> {
         let kind = self.input(sampler, "INTERPOLATION").and_then(|source| source.names.first().copied());
         let (into, out) = (self.input(sampler, "IN_TANGENT"), self.input(sampler, "OUT_TANGENT"));
         let full = times.floats.len() * 2;
-        let tangents = into.zip(out).map(|(into, out)| (into.floats, out.floats)).filter(|(into, out)| kind == Some("BEZIER") && values.stride == 1 && into.len() == full && out.len() == full);
-        (!times.floats.is_empty()).then_some(Curve { times: times.floats, values: values.floats, stride: values.stride, step: kind == Some("STEP"), tangents })
+        let tangents = into.zip(out).map(|(into, out)| (into.floats.to_vec(), out.floats.to_vec())).filter(|(into, out)| kind == Some("BEZIER") && values.stride == 1 && into.len() == full && out.len() == full);
+        (!times.floats.is_empty()).then_some(Curve { times: times.floats.to_vec(), values: values.floats.to_vec(), stride: values.stride, step: kind == Some("STEP"), tangents })
     }
 
     fn animate(&mut self) {
@@ -520,8 +592,9 @@ impl<'a> Import<'a> {
     }
 }
 
-pub fn read(text: &str, folder: Option<&Path>) -> Result<File> {
-    let document = Document::parse(text)?;
+pub fn read(input: Input, folder: Option<&Path>) -> Result<File> {
+    let (text, lists) = Lists::skim(Reader::from(input))?;
+    let document = Document::parse(&text)?;
     let root = document.root_element();
     ensure!(root.tag_name().name() == "COLLADA", "this is not a COLLADA file");
     let asset = one(root, "asset");
@@ -532,7 +605,7 @@ pub fn read(text: &str, folder: Option<&Path>) -> Result<File> {
         _ => Mat4::IDENTITY,
     };
     let ids = root.descendants().filter_map(|node| Some((node.attribute("id")?, node))).collect();
-    let mut import = Import { builder: Builder::new(folder, up * Mat4::from_scale(Vec3::splat(unit))), root, ids, sids: HashMap::new(), nodes: HashMap::new(), materials: HashMap::new(), meshes: HashMap::new(), skinned: Vec::new(), default: None, count: 0 };
+    let mut import = Import { builder: Builder::new(folder, up * Mat4::from_scale(Vec3::splat(unit))), lists: &lists, root, ids, sids: HashMap::new(), nodes: HashMap::new(), materials: HashMap::new(), meshes: HashMap::new(), skinned: Vec::new(), default: None, count: 0 };
     let scene = at(root, &["scene", "instance_visual_scene"]).and_then(|scene| import.ids.get(reference(scene, "url")).copied());
     let scene = scene.or_else(|| at(root, &["library_visual_scenes", "visual_scene"])).context("the file has no scene in it")?;
     for node in all(scene, "node") {

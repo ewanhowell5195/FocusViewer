@@ -102,6 +102,35 @@ fn collada_units_axes_materials_and_animation() {
 }
 
 #[test]
+fn collada_triangles_and_polylists_read_the_same() {
+    let inputs = r##"<input semantic="VERTEX" source="#v" offset="0"/><input semantic="NORMAL" source="#nr" offset="1"/><input semantic="TEXCOORD" source="#t" offset="2"/><input semantic="COLOR" source="#c" offset="1"/>"##;
+    let sources = r##"<source id="nr"><float_array id="na" count="6">0 0 1 0 1 0</float_array><technique_common><accessor source="#na" count="2" stride="3"/></technique_common></source>
+      <source id="c"><float_array id="ca" count="8">1 0 0 1 0 0 1 0.5</float_array><technique_common><accessor source="#ca" count="2" stride="4"/></technique_common></source>
+      <vertices id="v">"##;
+    let indices = "0 0 0 1 0 1 2 0 2 0 1 0 2 1 2 3 1 3";
+    let shapes = [
+        format!("<triangles material=\"m1\" count=\"2\">{inputs}<p>{indices}</p></triangles>"),
+        format!("<polylist material=\"m1\" count=\"2\">{inputs}<vcount>3 3</vcount><p>{indices}</p></polylist>"),
+        format!("<polygons material=\"m1\" count=\"2\">{inputs}<p>{}</p><p>{}</p></polygons>", &indices[..17], &indices[18..]),
+    ];
+    let folder = Folder::new("collada-shapes");
+    folder.write("pic.png", common::solid_png(2, 2, [10, 20, 30, 255]));
+    let [triangles, polylist, polygons] = shapes.map(|shape| {
+        let (before, rest) = DAE.split_once("<polylist").unwrap();
+        let (_, after) = rest.split_once("</lines>").unwrap();
+        folder.write("shapes.dae", format!("{before}{shape}{after}").replace("<vertices id=\"v\">", sources));
+        let scene = folder.open("shapes.dae");
+        common::corners(&scene).iter().map(|corner| (corner.position, corner.normal, corner.uv0, corner.color)).collect::<Vec<_>>()
+    });
+    assert_eq!(triangles.len(), 6);
+    assert_eq!(triangles.iter().map(|corner| corner.2).collect::<Vec<_>>(), [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    assert_eq!((triangles[0].3, triangles[5].3), ([u16::MAX, 0, 0, u16::MAX], [0, 0, u16::MAX, 32768]));
+    assert!(near3(triangles[0].1, [0.0, 0.0, 1.0]) && near3(triangles[5].1, [0.0, 1.0, 0.0]), "{triangles:?}");
+    assert_eq!(triangles, polylist);
+    assert_eq!(triangles, polygons);
+}
+
+#[test]
 fn collada_still_scene_bounds() {
     let still = DAE.replace("<channel source=\"#smp\" target=\"n/location.Z\"/>", "");
     let scene = parse(still, "still.dae");
@@ -193,6 +222,29 @@ fn three_mf_units_materials_components_and_textures() {
     assert!(sampling.nearest);
     assert!(scene.problems.is_empty(), "{:?}", scene.problems);
     assert_eq!(parse(bytes, "print.zip").triangles, 8, "3MF is recognised inside an archive by its content types");
+}
+
+#[test]
+fn three_mf_reads_the_same_in_every_spelling() {
+    let picture = common::solid_png(1, 1, [1, 2, 3, 255]);
+    let look = |model: &[u8]| {
+        let scene = parse(zip(&[("3D/3dmodel.model", model), ("3D/Textures/pic.png", &picture)]), "spelling.3mf");
+        common::corners(&scene).iter().map(|corner| (corner.position.map(f32::to_bits), corner.uv0.map(f32::to_bits), corner.color)).collect::<Vec<_>>()
+    };
+    let plain = look(MODEL_3MF.as_bytes());
+    let mut prefixed = MODEL_3MF.replace("xmlns=", "xmlns:c=");
+    for name in ["model", "resources", "object", "mesh", "vertices", "vertex", "triangles", "triangle", "components", "component", "build", "item", "basematerials", "base"] {
+        for (open, end) in [("<", " "), ("<", ">"), ("</", ">")] {
+            prefixed = prefixed.replace(&format!("{open}{name}{end}"), &format!("{open}c:{name}{end}"));
+        }
+    }
+    assert!(look(prefixed.as_bytes()) == plain);
+    let noted = MODEL_3MF.replace("<triangles>", "<triangles><!-- <triangle v1=\"0\" v2=\"1\" v3=\"2\"/> -->").replace("<vertices>", "<vertices>\n<!-- </vertices> -->");
+    assert!(look(noted.as_bytes()) == plain);
+    let loose = MODEL_3MF.replace("v1=\"0\" v2=\"2\" v3=\"1\"/>", "v3 = '1'\n v2='2'\tv1='0'></triangle>");
+    assert!(look(loose.as_bytes()) == plain);
+    let wide: Vec<u8> = format!("\u{feff}{}", MODEL_3MF.replace("UTF-8", "UTF-16")).encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert!(look(&wide) == plain);
 }
 
 #[test]

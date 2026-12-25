@@ -1,5 +1,6 @@
 use super::builder::{Builder, Look, Part, guess_cutout, linear_color, surface};
 use super::{facing, flag, floats, list, number, triple};
+use crate::geometry::pack_normal;
 use crate::gltf::{File, decode_base64};
 use anyhow::{Context, Result, bail, ensure};
 use glam::{EulerRot, Mat3, Mat4, Vec2, Vec3};
@@ -239,7 +240,7 @@ impl<'a> Load<'a> {
             let normal = (normals * facing(direction)).normalize_or_zero();
             let outward = (upright[1] - upright[0]).cross(upright[2] - upright[0]).dot(facing(direction)) >= 0.0;
             part.positions.extend(corners.map(|corner| corner.to_array()));
-            part.normals.extend([normal.to_array(); 4]);
+            part.normals.extend([pack_normal(normal); 4]);
             let order = if outward { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
             part.indices.extend(order.map(|corner| first + corner));
         }
@@ -282,7 +283,7 @@ impl<'a> Load<'a> {
                 let texel = Vec2::from(floats(face.get("uv").and_then(|uv| uv.get(*key)), [0.0; 2]));
                 let normal = averaged.get(key).map_or(*normal, |(sum, count)| *sum / *count);
                 part.positions.push(matrix.transform_point3(*place).to_array());
-                part.normals.push((normals * normal).normalize_or_zero().to_array());
+                part.normals.push(pack_normal((normals * normal).normalize_or_zero()));
                 part.uvs.push([texel.x / uv_size.x, texel.y / uv_size.y / frames]);
             }
             let corners: Vec<u32> = order.iter().map(|at| first + *at as u32).collect();
@@ -327,7 +328,7 @@ impl<'a> Load<'a> {
             let normal = (normals * normal).normalize_or_zero();
             let outward = (placed[1] - placed[0]).cross(placed[2] - placed[0]).dot(normal) >= 0.0;
             part.positions.extend(placed.map(|corner| corner.to_array()));
-            part.normals.extend([normal.to_array(); 4]);
+            part.normals.extend([pack_normal(normal); 4]);
             part.uvs.extend(uvs);
             part.indices.extend((if outward { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] }).map(|corner| first + corner));
         };

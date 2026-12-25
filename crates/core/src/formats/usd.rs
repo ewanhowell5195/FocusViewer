@@ -1,6 +1,8 @@
 use super::builder::{Builder, Edge, Look, Part, Shape, Shift, Track, colored, extend, moved, placed, plain, sheared, shift_uv, surface, z_up};
-use super::mesh::{Corners, strongest, triangulate};
-use super::{names, unpack};
+use super::mesh::{Corners, Layer, Links, strongest, triangulate};
+use super::{Archive, archive, names, unpack};
+use crate::disk;
+use crate::geometry::{pack_normal, quantize};
 use crate::gltf::{File, Material, Node, TextureInfo};
 use crate::image::Feed;
 use anyhow::{Context, Result, anyhow};
@@ -9,6 +11,8 @@ use openusd::ar::{Asset, ResolvedPath, Resolver};
 use openusd::usd::{Attribute, Prim, PrimPredicate, Stage, TimeCode};
 use openusd::{sdf, tf, vt};
 use serde_json::json;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::io::{self, Cursor};
@@ -22,9 +26,14 @@ const AROUND: usize = 48;
 
 type Made = Option<(usize, Vec<String>)>;
 
+enum Store {
+    Package(RefCell<Archive>, Vec<String>),
+    Alone(String, disk::Input),
+}
+
 struct Files {
     folder: Option<PathBuf>,
-    entries: HashMap<String, Vec<u8>>,
+    store: Store,
 }
 
 #[derive(Clone)]
@@ -47,8 +56,18 @@ fn tidy(path: &str) -> Option<String> {
 }
 
 impl Files {
-    fn packed(&self, name: &str) -> Option<&Vec<u8>> {
-        self.entries.get(name).or_else(|| self.entries.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, bytes)| bytes))
+    fn has(&self, name: &str) -> bool {
+        match &self.store {
+            Store::Package(_, names) => names.iter().any(|known| known.eq_ignore_ascii_case(name)),
+            Store::Alone(main, _) => main.eq_ignore_ascii_case(name),
+        }
+    }
+
+    fn packed(&self, name: &str) -> Option<Result<Vec<u8>>> {
+        self.has(name).then(|| match &self.store {
+            Store::Package(archive, _) => unpack(&mut archive.borrow_mut(), name),
+            Store::Alone(_, input) => Ok(input.part(0, input.len())?.into_owned()),
+        })
     }
 
     fn on_disk(&self, name: &str) -> Option<PathBuf> {
@@ -71,7 +90,7 @@ impl Resolver for Shelf {
 
     fn resolve(&self, asset_path: &str) -> Option<ResolvedPath> {
         let name = asset_path.strip_prefix(HOME)?;
-        (self.0.packed(name).is_some() || self.0.on_disk(name).is_some()).then(|| ResolvedPath::new(asset_path))
+        (self.0.has(name) || self.0.on_disk(name).is_some()).then(|| ResolvedPath::new(asset_path))
     }
 
     fn resolve_for_new_asset(&self, _: &str) -> Option<ResolvedPath> {
@@ -82,8 +101,8 @@ impl Resolver for Shelf {
         let path = resolved_path.to_string().replace('\\', "/");
         let name = path.strip_prefix(HOME).ok_or(io::ErrorKind::NotFound)?;
         let bytes = match self.0.packed(name) {
-            Some(bytes) => bytes.clone(),
-            None => crate::disk::read(self.0.on_disk(name).ok_or(io::ErrorKind::NotFound)?)?,
+            Some(bytes) => bytes.map_err(io::Error::other)?,
+            None => disk::read(self.0.on_disk(name).ok_or(io::ErrorKind::NotFound)?)?,
         };
         Ok(Box::new(Cursor::new(bytes)))
     }
@@ -113,9 +132,9 @@ fn numbers(value: vt::Value) -> Vec<f32> {
         Vec2h(v) => all(&[v], half_to_float),
         Vec3h(v) => all(&[v], half_to_float),
         Vec4h(v) => all(&[v], half_to_float),
-        Vec2fVec(v) => all(&v, same),
-        Vec3fVec(v) => all(&v, same),
-        Vec4fVec(v) => all(&v, same),
+        Vec2fVec(v) => bytemuck::cast_vec(v),
+        Vec3fVec(v) => bytemuck::cast_vec(v),
+        Vec4fVec(v) => bytemuck::cast_vec(v),
         Vec2dVec(v) => all(&v, double),
         Vec3dVec(v) => all(&v, double),
         Vec4dVec(v) => all(&v, double),
@@ -145,7 +164,7 @@ fn half_to_float(bits: u16) -> f32 {
 }
 
 fn rows<const N: usize>(numbers: Vec<f32>) -> Vec<[f32; N]> {
-    numbers.as_chunks::<N>().0.to_vec()
+    bytemuck::try_cast_vec(numbers).unwrap_or_else(|(_, numbers)| numbers.as_chunks::<N>().0.to_vec())
 }
 
 fn words(value: vt::Value) -> Vec<String> {
@@ -306,16 +325,28 @@ struct Primvar {
 }
 
 impl Primvar {
-    fn at<const N: usize>(&self, face: usize, corner: usize, vertex: usize) -> [f32; N] {
+    fn straight(&self, points: usize) -> bool {
+        self.indices.is_empty() && !["faceVarying", "uniform", "constant"].contains(&self.spread.as_str()) && self.values.len() / self.width == points
+    }
+
+    fn slot(&self, face: usize, corner: usize, vertex: usize) -> usize {
         let slot = match self.spread.as_str() {
             "faceVarying" => corner,
             "uniform" => face,
             "constant" => 0,
             _ => vertex,
         };
-        let slot = if self.indices.is_empty() { slot } else { self.indices.get(slot).copied().unwrap_or(0).max(0) as usize };
+        if self.indices.is_empty() { slot } else { self.indices.get(slot).copied().unwrap_or(0).max(0) as usize }
+    }
+
+    fn at<const N: usize>(&self, face: usize, corner: usize, vertex: usize) -> [f32; N] {
+        let slot = self.slot(face, corner, vertex);
         std::array::from_fn(|i| if i < self.width { self.values.get(slot * self.width + i).copied().unwrap_or(0.0) } else { 1.0 })
     }
+}
+
+fn layer<T: Copy>(list: Cow<[T]>, links: Vec<u32>, rest: T) -> Layer<T> {
+    if links.is_empty() { Layer::Points(list) } else { Layer::Linked { list, links: Links::Own(links), rest } }
 }
 
 fn primvar(prim: &Prim, name: &str, width: usize, spread: &str) -> Option<Primvar> {
@@ -364,7 +395,7 @@ impl Import {
             return *image;
         }
         let name = known.as_deref().and_then(|path| path.strip_prefix(HOME)).map(str::to_string).or_else(|| tidy(&authored));
-        let packed = name.as_ref().and_then(|name| self.files.packed(name)).cloned();
+        let packed = name.as_ref().and_then(|name| self.files.packed(name)?.ok());
         let image = match packed {
             Some(bytes) => self.builder.embedded(bytes),
             None => self.builder.file(&[name.as_deref().unwrap_or_default(), &authored]),
@@ -559,10 +590,11 @@ impl Import {
         let flipped = word(prim, "orientation").as_deref() == Some("leftHanded");
         let holes = value(&prim.attribute("holeIndices")).map(whole).unwrap_or_default();
 
-        let mut groups: Vec<(Option<String>, Vec<usize>)> = Vec::new();
-        let mut owner = vec![0usize; counts.len()];
+        let mut groups: Vec<(Option<String>, Vec<u32>)> = Vec::new();
+        let mut owner = Vec::new();
         for subset in children(prim).iter().filter(|child| kind(child) == "GeomSubset" && word(child, "familyName").is_none_or(|family| family == "materialBind")) {
             let faces: Vec<usize> = value(&subset.attribute("indices")).map(whole).unwrap_or_default().into_iter().filter_map(|face| usize::try_from(face).ok()).collect();
+            owner.resize(counts.len(), 0);
             groups.push((bound(subset).or_else(|| material.clone()), Vec::new()));
             for face in faces {
                 if let Some(slot) = owner.get_mut(face) {
@@ -571,8 +603,11 @@ impl Import {
             }
         }
         groups.insert(0, (material.clone(), Vec::new()));
-        owner.iter().enumerate().for_each(|(face, group)| groups[*group].1.push(face));
-        let starts: Vec<usize> = counts.iter().scan(0usize, |at, count| Some(std::mem::replace(at, *at + (*count).max(0) as usize))).collect();
+        owner.iter().enumerate().for_each(|(face, group)| groups[*group].1.push(face as u32));
+        if owner.is_empty() {
+            groups[0].1.extend(0..counts.len() as u32);
+        }
+        let starts: Vec<u32> = counts.iter().scan(0u32, |at, count| Some(std::mem::replace(at, at.saturating_add((*count).max(0) as u32)))).collect();
 
         let normals = primvar(prim, "primvars:normals", 3, "vertex").or_else(|| primvar(prim, "normals", 3, "vertex"));
         let tints = primvar(prim, "primvars:displayColor", 3, "constant").filter(|tints| tints.values.len() >= 3);
@@ -610,7 +645,8 @@ impl Import {
             })
             .collect();
 
-        let mut parts = Vec::new();
+        let normal_linked = normals.as_ref().is_some_and(|normals| !normals.straight(points.len()));
+        let mut made = Vec::new();
         for (material, faces) in groups {
             let paint = material.as_deref().and_then(|path| self.paint(path));
             let painted = paint.is_none() && tints.is_some();
@@ -620,8 +656,10 @@ impl Import {
             let uv_name = named.or_else(|| names.iter().any(|name| *name == "primvars:st").then(|| "primvars:st".to_string())).or_else(|| spare_uv.clone());
             let uvs = uv_name.and_then(|name| primvar(prim, &name, 2, "vertex"));
             let mut corners = Corners::default();
-            for face in faces {
-                let (start, count) = (starts[face], counts[face].max(0) as usize);
+            let uv_linked = uvs.as_ref().is_some_and(|uvs| !uvs.straight(points.len()));
+            let (mut normal_links, mut uv_links, mut colors) = (Vec::new(), Vec::new(), Vec::new());
+            for face in faces.into_iter().map(|face| face as usize) {
+                let (start, count) = (starts[face] as usize, counts[face].max(0) as usize);
                 let Some(ring) = vertices.get(start..start + count).filter(|ring| ring.iter().all(|vertex| (*vertex as usize) < points.len())) else { continue };
                 if holes.contains(&(face as i32)) {
                     continue;
@@ -634,22 +672,36 @@ impl Import {
                     for corner in triangle {
                         let vertex = ring[corner] as usize;
                         corners.vertex.push(vertex as u32);
-                        if let Some(normals) = &normals {
-                            corners.normals.push(normals.at(face, start + corner, vertex));
+                        if let Some(normals) = normals.as_ref().filter(|_| normal_linked) {
+                            normal_links.push(normals.slot(face, start + corner, vertex) as u32);
                         }
-                        if let Some(uvs) = &uvs {
-                            let [u, v] = uvs.at(face, start + corner, vertex);
-                            corners.uvs.push([u, 1.0 - v]);
+                        if let Some(uvs) = uvs.as_ref().filter(|_| uv_linked) {
+                            uv_links.push(uvs.slot(face, start + corner, vertex) as u32);
                         }
                         if let Some(tints) = tints.as_ref().filter(|_| painted) {
                             let [r, g, b] = tints.at(face, start + corner, vertex);
                             let [a] = clears.as_ref().map_or([1.0], |clears| clears.at(face, start + corner, vertex));
-                            corners.colors.push([r, g, b, a]);
+                            colors.push([r, g, b, a].map(quantize));
                         }
                     }
                 });
             }
-            let (mut part, from) = corners.part(&points, paint.material);
+            corners.colors = Layer::Corners(colors);
+            made.push((paint.material, corners, normal_links, uvs, uv_links));
+        }
+        drop((vertices, counts, starts, owner));
+        let directions: Vec<u32> = normals.map(|normals| normals.values.as_chunks::<3>().0.iter().map(|normal| pack_normal(*normal)).collect()).unwrap_or_default();
+
+        let mut parts = Vec::new();
+        for (material, mut corners, normal_links, uvs, uv_links) in made {
+            if !directions.is_empty() {
+                corners.normals = layer(directions.as_slice().into(), normal_links, 0);
+            }
+            if let Some(uvs) = uvs {
+                let list = uvs.values.as_chunks::<2>().0.iter().map(|[u, v]| [*u, 1.0 - v]).collect();
+                corners.uvs = layer(list, uv_links, [0.0, 1.0]);
+            }
+            let (mut part, from) = corners.part(&points, material);
             part.targets = shapes.iter().map(|shape| Shift { positions: from.iter().map(|vertex| shape[*vertex as usize]).collect(), normals: Vec::new() }).collect();
             if width > 0 {
                 (part.joints, part.weights) = from.iter().map(|vertex| bind(*vertex as usize)).unzip();
@@ -708,7 +760,7 @@ impl Import {
         let color = tint.filter(|_| paint.is_none());
         let paint = paint.unwrap_or_else(|| self.bare(color.is_some(), false));
         let vertex: Vec<u32> = rings.iter().flat_map(|ring| (1..ring.len() - 1).flat_map(move |i| [ring[0], ring[i], ring[i + 1]])).collect();
-        let colors = color.map_or(Vec::new(), |[r, g, b]| vec![[r, g, b, 1.0]; vertex.len()]);
+        let colors = color.map_or(Layer::None, |[r, g, b]| Layer::Faces(vec![[r, g, b, 1.0].map(quantize); vertex.len() / 3]));
         let (part, _) = Corners { vertex, colors, ..Default::default() }.part(&points, paint.material);
         Some((self.builder.mesh(vec![part])?, Vec::new()))
     }
@@ -716,7 +768,7 @@ impl Import {
     fn lines(&mut self, prim: &Prim, kind: &str, material: &Option<String>) -> Made {
         let positions: Vec<[f32; 3]> = rows(numbers(value(&prim.attribute("points"))?));
         let paint = material.as_deref().and_then(|path| self.paint(path)).filter(|paint| !paint.textured);
-        let colors: Vec<[f32; 4]> = primvar(prim, "primvars:displayColor", 3, "constant").filter(|_| paint.is_none()).map(|tints| (0..positions.len()).map(|i| tints.at::<3>(0, i, i)).map(|[r, g, b]| [r, g, b, 1.0]).collect()).unwrap_or_default();
+        let colors: Vec<[u16; 4]> = primvar(prim, "primvars:displayColor", 3, "constant").filter(|_| paint.is_none()).map(|tints| (0..positions.len()).map(|i| tints.at::<3>(0, i, i)).map(|[r, g, b]| [r, g, b, 1.0].map(quantize)).collect()).unwrap_or_default();
         let paint = paint.unwrap_or_else(|| self.bare(!colors.is_empty(), false));
         let mut part = Part { colors, material: Some(paint.material), shape: Shape::Points, ..Default::default() };
         if kind == "BasisCurves" {
@@ -900,22 +952,19 @@ impl Import {
     }
 }
 
-pub fn read(bytes: Vec<u8>, path: Option<&Path>) -> Result<File> {
+pub fn read(input: disk::Input, path: Option<&Path>) -> Result<File> {
     let folder = path.and_then(Path::parent);
-    let mut entries = HashMap::new();
+    let packed = input.head(4)?.starts_with(b"PK\x03\x04");
     let mut main = format!("{}.usd", path.and_then(Path::file_stem).map_or("model".into(), |stem| stem.to_string_lossy().replace(['[', ']', ':'], "_")));
-    if bytes.starts_with(b"PK\x03\x04") {
-        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let store = if packed {
+        let archive = archive(input)?;
         let names: Vec<String> = names(&archive).into_iter().filter(|name| !name.is_empty() && !name.ends_with('/')).collect();
         main = names.iter().find(|name| [".usdc", ".usda", ".usd"].iter().any(|end| name.to_ascii_lowercase().ends_with(end))).context("the file has no model in it")?.clone();
-        for name in names {
-            let data = unpack(&mut archive, &name)?;
-            entries.insert(name, data);
-        }
+        Store::Package(RefCell::new(archive), names)
     } else {
-        entries.insert(main.clone(), bytes);
-    }
-    let files = Rc::new(Files { folder: folder.map(Path::to_path_buf), entries });
+        Store::Alone(main.clone(), input)
+    };
+    let files = Rc::new(Files { folder: folder.map(Path::to_path_buf), store });
     let stage = Stage::builder().resolver(Shelf(files.clone())).open(&format!("{HOME}{main}")).map_err(|error| anyhow!("{error}"))?;
     let metadata = |name: &str| stage.stage_metadata(name).ok().flatten();
     let up = match metadata("upAxis").map(words).and_then(|words| words.into_iter().next()).as_deref() {

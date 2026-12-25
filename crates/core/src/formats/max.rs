@@ -1,5 +1,6 @@
 use super::builder::{Builder, Look, Part, guess_cutout, linear_color, plain, shift_uv, surface, z_up};
-use super::mesh::{Corners, pick};
+use super::mesh::{Corners, Layer};
+use crate::geometry::pack_normal;
 use crate::gltf::{File, TextureInfo};
 use crate::image::Feed;
 use anyhow::{Context, Result, ensure};
@@ -188,12 +189,11 @@ fn object(data: &[u8], materials: &HashMap<String, usize>, default: usize) -> Ve
                 let own = smoothing.get(*face).copied().unwrap_or(0);
                 for vertex in faces[*face] {
                     let total: Vec3 = around[&vertex].iter().filter(|other| *other == face || smoothing.get(**other).copied().unwrap_or(0) & own != 0).map(|other| cross[*other]).sum();
-                    normals.push(total.normalize_or_zero().to_array());
+                    normals.push(pack_normal(total.normalize_or_zero()));
                 }
             }
-            let uvs = if uvs.len() == points.len() { pick(&uvs, vertex.iter().map(|index| *index as usize)) } else { Vec::new() };
-            let uvs = uvs.into_iter().map(|[u, v]| [u, 1.0 - v]).collect();
-            Corners { vertex, normals, uvs, ..Default::default() }.part(&points, material).0
+            let uvs = if uvs.len() == points.len() { Layer::Points(uvs.iter().map(|[u, v]| [*u, 1.0 - v]).collect()) } else { Layer::None };
+            Corners { vertex, normals: Layer::Corners(normals), uvs, ..Default::default() }.part(&points, material).0
         })
         .collect()
 }

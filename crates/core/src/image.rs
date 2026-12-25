@@ -1,12 +1,15 @@
+use crate::disk::{Input, Reader};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use glam::{Vec3, Vec4};
+use std::borrow::Borrow;
 use std::cell::Cell;
-use std::io::Cursor;
+use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, PoisonError};
 
 pub const MAX_SIZE: u32 = 16384;
 const DECODING: usize = 128 << 20;
+const READ: usize = 1 << 16;
 const SOFT_EDGE: usize = 8;
 pub const IMAGES: [&str; 5] = ["png", "gif", "bmp", "webp", "tga"];
 
@@ -225,7 +228,7 @@ pub(crate) fn check(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn png_reader<R: std::io::BufRead + std::io::Seek>(source: R) -> Result<png::Reader<R>> {
+pub(crate) fn png_reader<R: BufRead + Seek>(source: R) -> Result<png::Reader<R>> {
     let mut decoder = png::Decoder::new(source);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     decoder.set_ignore_text_chunk(true);
@@ -236,8 +239,8 @@ pub(crate) fn png_reader<R: std::io::BufRead + std::io::Seek>(source: R) -> Resu
     Ok(reader)
 }
 
-fn png(data: &[u8], limit: Option<u32>, share: &Share) -> Result<(Pixels, Option<Coverage>)> {
-    let mut reader = png_reader(Cursor::new(data))?;
+fn png(source: impl BufRead + Seek, limit: Option<u32>, share: &Share) -> Result<(Pixels, Option<Coverage>)> {
+    let mut reader = png_reader(source)?;
     let (width, height) = (reader.info().width, reader.info().height);
     let channels = reader.output_color_type().0.samples();
     if !reader.info().interlaced
@@ -463,7 +466,7 @@ pub fn produce(sources: &[Source], index: usize) -> Result<Pixels> {
 pub fn produce_within(sources: &[Source], index: usize, limit: Option<u32>, share: &Share) -> Result<(Pixels, Option<Coverage>)> {
     match &sources[index] {
         Source::Bytes(data) => decode_within(data, limit, share),
-        Source::File(path) => decode_within(&std::fs::read(path)?, limit, share).with_context(|| format!("\"{}\"", path.file_name().unwrap_or_default().to_string_lossy())),
+        Source::File(path) => decode_from(Input::disk(path)?.into(), limit, share).with_context(|| format!("\"{}\"", path.file_name().unwrap_or_default().to_string_lossy())),
         Source::Missing(name) => Err(anyhow!("\"{name}\" could not be found")),
         Source::Bump(image) => Ok(bump(produce_within(sources, *image, None, share)?.0).within(limit)),
         Source::Mix(feeds) => mix(sources, feeds, share).map(|pixels| pixels.within(limit)),
@@ -508,9 +511,20 @@ pub fn decode(data: &[u8]) -> Result<Pixels> {
     decode_within(data, None, &Budget::default().share()).map(|(pixels, _)| pixels)
 }
 
+pub fn decode_from<I: Borrow<Input>>(mut source: Reader<I>, limit: Option<u32>, share: &Share) -> Result<(Pixels, Option<Coverage>)> {
+    let mut head = Vec::new();
+    (&mut source).take(4).read_to_end(&mut head)?;
+    if head != b"\x89PNG" {
+        return decode_within(&source.all()?, limit, share);
+    }
+    source.rewind()?;
+    let (pixels, coverage) = png(BufReader::with_capacity(READ, source), limit, share)?;
+    Ok(if coverage.is_some() { (pixels, coverage) } else { pixels.within(limit) })
+}
+
 pub fn decode_within(data: &[u8], limit: Option<u32>, share: &Share) -> Result<(Pixels, Option<Coverage>)> {
     let (pixels, coverage) = match data {
-        [0x89, b'P', b'N', b'G', ..] => png(data, limit, share)?,
+        [0x89, b'P', b'N', b'G', ..] => png(Cursor::new(data), limit, share)?,
         [0xff, 0xd8, ..] => jpeg(data, limit, share)?,
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => webp(data, limit, share)?,
         _ => {

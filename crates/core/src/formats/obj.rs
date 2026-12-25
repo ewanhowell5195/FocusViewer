@@ -1,6 +1,8 @@
 use super::builder::{Builder, Part, Shape, linear_color};
 use super::fbx::{Import, palette, shown, used};
-use super::mesh::{Corners, triangulate, weld};
+use super::mesh::{Corners, Layer, Links, Welder, triangulate, weld};
+use crate::disk::Input;
+use crate::geometry::{pack_normal, quantize};
 use crate::gltf::File;
 use anyhow::{Context, Result, bail, ensure};
 use glam::{DVec3, Mat4, Vec3};
@@ -8,34 +10,50 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
-const CHUNK: usize = 1 << 20;
+const AT_ONCE: usize = 32;
 const NONE: u32 = u32::MAX;
+const NARROW: u32 = u16::MAX as u32;
 const HEAD: usize = 200;
 const POWERS: [f64; 16] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
 
-enum Mark<'a> {
-    Object(&'a [u8]),
-    Group(&'a [u8]),
-    Material(&'a [u8]),
-    Library(&'a [u8]),
+enum Mark {
+    Object(Vec<u8>),
+    Group(Vec<u8>),
+    Material(Vec<u8>),
+    Library(Vec<u8>),
     Smooth(bool),
 }
 
+enum List {
+    Narrow(Vec<u16>, u32),
+    Wide(Vec<u32>),
+}
+
+struct Faces {
+    points: List,
+    uvs: List,
+    normals: List,
+    ends: Vec<u32>,
+    every: usize,
+    count: usize,
+}
+
 #[derive(Default)]
-struct Chunk<'a> {
+struct Chunk {
     points: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
-    normals: Vec<[f32; 3]>,
+    normals: Vec<u32>,
     colors: Vec<[f32; 3]>,
     painted: Vec<[f32; 3]>,
     corners: Vec<[u32; 3]>,
     ends: Vec<u32>,
-    marks: Vec<(usize, Mark<'a>)>,
+    marks: Vec<(usize, Mark)>,
 }
 
 struct Run {
-    chunk: usize,
+    chunk: Arc<Faces>,
     faces: Range<usize>,
     material: Option<usize>,
     smooth: bool,
@@ -49,32 +67,20 @@ struct Mesh {
 struct Geometry {
     points: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
-    normals: Vec<[f32; 3]>,
-    colors: Vec<[f32; 3]>,
-    faces: Vec<(Vec<[u32; 3]>, Vec<u32>)>,
+    normals: Vec<u32>,
+    colors: Vec<[u16; 4]>,
+    faces: Vec<Arc<Faces>>,
     meshes: Vec<Mesh>,
     materials: Vec<Vec<u8>>,
     libraries: Vec<String>,
     smoothed: bool,
 }
 
-struct Group<'a> {
-    runs: Vec<(&'a Run, usize)>,
+struct Group {
+    runs: Vec<(Run, usize)>,
     material: usize,
     painted: bool,
-}
-
-fn pieces(bytes: &[u8]) -> Vec<&[u8]> {
-    let mut rest = bytes;
-    let mut out = Vec::new();
-    while rest.len() > CHUNK {
-        let Some(line) = rest[CHUNK..].iter().position(|byte| *byte == b'\n') else { break };
-        let (piece, after) = rest.split_at(CHUNK + line + 1);
-        out.push(piece);
-        rest = after;
-    }
-    out.push(rest);
-    out
+    textured: bool,
 }
 
 fn join_lines(bytes: &mut [u8]) {
@@ -159,7 +165,7 @@ fn baked(text: &[u8]) -> impl Iterator<Item = [f32; 3]> {
     text.as_chunks::<8>().0.iter().map(move |argb| [2, 4, 6].map(|at| (digit(argb[at]) * 16.0 + digit(argb[at + 1])) / 255.0))
 }
 
-fn parse<'a>(piece: &'a [u8], before: [usize; 3], sizes: [usize; 3]) -> Result<Chunk<'a>> {
+fn parse(piece: &[u8], before: [usize; 3], sizes: [usize; 3]) -> Result<Chunk> {
     let mut chunk = Chunk { points: Vec::with_capacity(sizes[0]), uvs: Vec::with_capacity(sizes[1]), normals: Vec::with_capacity(sizes[2]), ..Default::default() };
     for line in piece.split(|byte| *byte == b'\n') {
         let (kind, rest) = split(line);
@@ -180,7 +186,7 @@ fn parse<'a>(piece: &'a [u8], before: [usize; 3], sizes: [usize; 3]) -> Result<C
                 continue;
             }
             b"vn" => {
-                chunk.normals.push(reals::<3>(&mut words)?.map(|value| value as f32));
+                chunk.normals.push(pack_normal(reals::<3>(&mut words)?.map(|value| value as f32)));
                 continue;
             }
             b"f" | b"l" => {
@@ -203,10 +209,10 @@ fn parse<'a>(piece: &'a [u8], before: [usize; 3], sizes: [usize; 3]) -> Result<C
                 chunk.corners.truncate(chunk.ends.last().map_or(0, |end| *end as usize));
                 continue;
             }
-            b"o" if !name(rest).is_empty() => Mark::Object(name(rest)),
-            b"g" => Mark::Group(name(rest)),
-            b"usemtl" => Mark::Material(name(rest)),
-            b"mtllib" => Mark::Library(name(rest)),
+            b"o" if !name(rest).is_empty() => Mark::Object(name(rest).to_vec()),
+            b"g" => Mark::Group(name(rest).to_vec()),
+            b"usemtl" => Mark::Material(name(rest).to_vec()),
+            b"mtllib" => Mark::Library(name(rest).to_vec()),
             b"s" => Mark::Smooth(!matches!(name(rest), b"off" | b"0")),
             b"#MRGB" => {
                 chunk.painted.extend(baked(rest.trim_ascii()));
@@ -219,17 +225,78 @@ fn parse<'a>(piece: &'a [u8], before: [usize; 3], sizes: [usize; 3]) -> Result<C
     Ok(chunk)
 }
 
-fn gathered<T>(chunks: &mut [Chunk], list: impl Fn(&mut Chunk) -> Vec<T>) -> Vec<T> {
-    let lists: Vec<Vec<T>> = chunks.iter_mut().map(list).collect();
-    let mut out = Vec::with_capacity(lists.iter().map(Vec::len).sum());
-    lists.into_iter().for_each(|mut list| out.append(&mut list));
-    out
+fn known(index: u32, count: usize) -> u32 {
+    if (index as usize) < count { index } else { NONE }
+}
+
+fn tint(color: [f32; 3]) -> [u16; 4] {
+    let [r, g, b] = linear_color(color);
+    [r, g, b, 1.0].map(quantize)
+}
+
+fn piece(input: &Input, block: &Range<usize>) -> Result<Vec<u8>> {
+    let mut piece = input.part(block.start, block.len())?.into_owned();
+    join_lines(&mut piece);
+    Ok(piece)
+}
+
+impl List {
+    fn new(values: impl Iterator<Item = u32> + Clone) -> Self {
+        let (low, high) = values.clone().filter(|value| *value != NONE).fold((NONE, 0), |(low, high), value| (low.min(value), high.max(value)));
+        match high.saturating_sub(low) {
+            _ if low == NONE => Self::Wide(Vec::new()),
+            0..NARROW => Self::Narrow(values.map(|value| if value == NONE { NARROW } else { value - low } as u16).collect(), low),
+            _ => Self::Wide(values.collect()),
+        }
+    }
+
+    fn at(&self, corner: usize) -> u32 {
+        match self {
+            Self::Narrow(list, low) => match list[corner] as u32 {
+                NARROW => NONE,
+                value => low + value,
+            },
+            Self::Wide(list) => list.get(corner).copied().unwrap_or(NONE),
+        }
+    }
+}
+
+impl Faces {
+    fn new(corners: Vec<[u32; 3]>, mut ends: Vec<u32>, total: [usize; 3]) -> Self {
+        let last = total[0].saturating_sub(1) as u32;
+        let list = |slot: usize| List::new(corners.iter().map(move |corner| known(corner[slot], total[slot])));
+        let count = ends.len();
+        let every = ends.first().map_or(0, |end| *end as usize);
+        let even = ends.iter().enumerate().all(|(face, end)| (face + 1) * every == *end as usize);
+        if even {
+            ends = Vec::new();
+        }
+        ends.shrink_to_fit();
+        Self { points: List::new(corners.iter().map(|corner| corner[0].min(last))), uvs: list(1), normals: list(2), ends, every: if even { every } else { 0 }, count }
+    }
+
+    fn end(&self, faces: usize) -> usize {
+        match faces.checked_sub(1) {
+            Some(last) if self.every == 0 => self.ends[last] as usize,
+            _ => faces * self.every,
+        }
+    }
+}
+
+impl Run {
+    fn corners(&self) -> Range<usize> {
+        self.chunk.end(self.faces.start)..self.chunk.end(self.faces.end)
+    }
+
+    fn outlines(&self) -> impl Iterator<Item = Range<usize>> {
+        self.faces.clone().map(|face| self.chunk.end(face)..self.chunk.end(face + 1))
+    }
 }
 
 impl Geometry {
-    fn read(bytes: &[u8]) -> Result<Self> {
-        let pieces = pieces(bytes);
-        let sizes: Vec<[usize; 3]> = pieces.par_iter().map(|piece| count(piece)).collect();
+    fn read(input: &Input) -> Result<Self> {
+        let blocks = input.blocks()?;
+        let sizes = blocks.par_iter().map(|block| Ok(count(&piece(input, block)?))).collect::<Result<Vec<[usize; 3]>>>()?;
         let mut total = [0; 3];
         let mut starts = Vec::with_capacity(sizes.len());
         for size in &sizes {
@@ -237,53 +304,62 @@ impl Geometry {
             total = [0, 1, 2].map(|slot| total[slot] + size[slot]);
         }
         ensure!(total.iter().all(|count| *count < NONE as usize), "the model is too large");
-        let mut chunks = pieces.par_iter().zip(starts).zip(sizes).map(|((piece, start), size)| parse(piece, start, size)).collect::<Result<Vec<_>>>()?;
 
-        let mut out = Geometry { points: Vec::new(), uvs: Vec::new(), normals: Vec::new(), colors: Vec::new(), faces: Vec::new(), meshes: Vec::new(), materials: Vec::new(), libraries: Vec::new(), smoothed: false };
-        let zbrush = bytes[..bytes.len().min(HEAD)].windows(23).any(|text| text == b"File exported by ZBrush");
-        out.divide(&chunks, zbrush);
-        if chunks.iter().any(|chunk| !chunk.painted.is_empty()) {
-            out.colors = gathered(&mut chunks, |chunk| std::mem::take(&mut chunk.painted));
-            out.colors.resize(total[0], [0.0; 3]);
-        } else if chunks.iter().any(|chunk| !chunk.colors.is_empty()) {
-            out.colors = gathered(&mut chunks, |chunk| {
-                chunk.colors.resize(chunk.points.len(), [0.0; 3]);
-                std::mem::take(&mut chunk.colors)
-            });
+        let mut out = Geometry { points: Vec::with_capacity(total[0]), uvs: Vec::with_capacity(total[1]), normals: Vec::with_capacity(total[2]), colors: Vec::new(), faces: Vec::with_capacity(blocks.len()), meshes: Vec::new(), materials: Vec::new(), libraries: Vec::new(), smoothed: false };
+        let mut painted = Vec::new();
+        let mut marks = Vec::with_capacity(blocks.len());
+        let blocks: Vec<_> = blocks.into_iter().zip(starts).zip(sizes).collect();
+        for group in blocks.chunks(AT_ONCE) {
+            let chunks = group
+                .par_iter()
+                .map(|((block, start), size)| {
+                    let mut chunk = parse(&piece(input, block)?, *start, *size)?;
+                    let faces = Faces::new(std::mem::take(&mut chunk.corners), std::mem::take(&mut chunk.ends), total);
+                    Ok((chunk, faces))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (chunk, faces) in chunks {
+                if !chunk.colors.is_empty() {
+                    out.colors.resize(out.points.len(), [0, 0, 0, u16::MAX]);
+                    out.colors.extend(chunk.colors.into_iter().map(tint));
+                }
+                out.points.extend(chunk.points);
+                out.uvs.extend(chunk.uvs);
+                out.normals.extend(chunk.normals);
+                out.faces.push(Arc::new(faces));
+                painted.extend(chunk.painted.into_iter().map(tint));
+                marks.push(chunk.marks);
+            }
         }
-        out.points = gathered(&mut chunks, |chunk| std::mem::take(&mut chunk.points));
-        out.uvs = gathered(&mut chunks, |chunk| std::mem::take(&mut chunk.uvs));
-        out.normals = gathered(&mut chunks, |chunk| std::mem::take(&mut chunk.normals));
-        out.faces = chunks.into_iter().map(|chunk| (chunk.corners, chunk.ends)).collect();
+        if !painted.is_empty() {
+            out.colors = painted;
+        }
+        if !out.colors.is_empty() {
+            out.colors.resize(total[0], [0, 0, 0, u16::MAX]);
+        }
+        let zbrush = input.head(HEAD)?.windows(23).any(|text| text == b"File exported by ZBrush");
+        out.divide(&marks, zbrush);
         ensure!(!out.points.is_empty() || out.meshes.is_empty(), "the faces use points that do not exist");
-
-        let last = out.points.len().saturating_sub(1) as u32;
-        let (uvs, normals) = (out.uvs.len() as u32, out.normals.len() as u32);
-        out.faces.par_iter_mut().flat_map(|(corners, _)| corners).for_each(|[point, uv, normal]| {
-            *point = (*point).min(last);
-            *uv = if *uv < uvs { *uv } else { NONE };
-            *normal = if *normal < normals { *normal } else { NONE };
-        });
         Ok(out)
     }
 
-    fn divide(&mut self, chunks: &[Chunk], merge_groups: bool) {
+    fn divide(&mut self, chunks: &[Vec<(usize, Mark)>], merge_groups: bool) {
         let mut known: HashMap<&[u8], usize> = HashMap::new();
         let (mut object, mut group): (&[u8], &[u8]) = (b"", b"");
         let (mut material, mut smooth, mut fresh) = (None, false, true);
-        for (at, chunk) in chunks.iter().enumerate() {
+        for (faces, chunk) in std::mem::take(&mut self.faces).into_iter().zip(chunks) {
             let mut from = 0;
-            let mut marks = chunk.marks.iter();
+            let mut marks = chunk.iter();
             loop {
                 let mark = marks.next();
-                let to = mark.map_or(chunk.ends.len(), |(face, _)| *face);
+                let to = mark.map_or(faces.count, |(face, _)| *face);
                 if to > from {
                     if std::mem::take(&mut fresh) {
                         let name = if object.is_empty() && !merge_groups { group } else { object };
                         self.meshes.push(Mesh { name: String::from_utf8_lossy(name).into_owned(), runs: Vec::new() });
                     }
                     if let Some(mesh) = self.meshes.last_mut() {
-                        mesh.runs.push(Run { chunk: at, faces: from..to, material, smooth });
+                        mesh.runs.push(Run { chunk: faces.clone(), faces: from..to, material, smooth });
                     }
                     from = to;
                 }
@@ -294,7 +370,7 @@ impl Geometry {
                         group = name;
                         fresh |= object.is_empty() && !merge_groups;
                     }
-                    Some((_, Mark::Material(b""))) => material = None,
+                    Some((_, Mark::Material(name))) if name.is_empty() => material = None,
                     Some((_, Mark::Material(name))) => {
                         material = Some(*known.entry(name).or_insert_with(|| {
                             self.materials.push(name.to_vec());
@@ -311,106 +387,101 @@ impl Geometry {
         }
     }
 
-    fn outlines<'a>(&'a self, run: &'a Run) -> impl Iterator<Item = &'a [[u32; 3]]> {
-        let (corners, ends) = &self.faces[run.chunk];
-        run.faces.clone().map(move |face| {
-            let first = if face == 0 { 0 } else { ends[face - 1] as usize };
-            &corners[first..ends[face] as usize]
-        })
-    }
-
-    fn corners<'a>(&'a self, run: &'a Run) -> &'a [[u32; 3]] {
-        let (corners, ends) = &self.faces[run.chunk];
-        let first = if run.faces.start == 0 { 0 } else { ends[run.faces.start - 1] as usize };
-        &corners[first..ends[run.faces.end - 1] as usize]
-    }
-
     fn colorful(&self, mesh: &Mesh) -> bool {
-        !self.colors.is_empty() && mesh.runs.iter().flat_map(|run| self.corners(run)).any(|[point, ..]| self.colors[*point as usize].iter().sum::<f32>() > 0.0)
+        !self.colors.is_empty() && mesh.runs.iter().any(|run| run.corners().any(|corner| self.colors[run.chunk.points.at(corner) as usize][..3] != [0; 3]))
     }
 
-    fn made_normals(&self, mesh: &Mesh) -> Vec<Vec3> {
-        let point = |corner: &[u32; 3]| Vec3::from(self.points[corner[0] as usize]);
-        let mut normals = Vec::new();
+    fn made_normals(&self, groups: &[Group]) -> Vec<u32> {
+        let point = |index: u32| Vec3::from(self.points[index as usize]);
+        let mut runs: Vec<&(Run, usize)> = groups.iter().flat_map(|group| &group.runs).collect();
+        runs.sort_by_key(|(_, first)| *first);
+        let mut normals = Vec::with_capacity(runs.iter().map(|(run, _)| run.corners().len()).sum());
         let mut shared = Vec::new();
-        for run in &mesh.runs {
-            for outline in self.outlines(run) {
-                let normal: Vec3 = outline.windows(2).skip(1).map(|pair| (point(&pair[0]) - point(&outline[0])).cross(point(&pair[1]) - point(&outline[0]))).sum();
+        for (run, _) in runs {
+            let points = &run.chunk.points;
+            for outline in run.outlines() {
+                let first = if outline.is_empty() { Vec3::ZERO } else { point(points.at(outline.start)) };
+                let normal: Vec3 = (outline.start + 2..outline.end).map(|corner| (point(points.at(corner - 1)) - first).cross(point(points.at(corner)) - first)).sum();
                 if run.smooth {
-                    shared.extend((normals.len()..).zip(outline).map(|(at, corner)| (at, [corner[0]])));
+                    shared.extend((normals.len() as u32..).zip(outline.clone().map(|corner| points.at(corner))));
                 }
-                normals.extend(outline.iter().map(|_| normal));
+                normals.extend(outline.map(|_| normal));
             }
         }
-        let welded = weld(&shared.iter().map(|(_, row)| *row).collect::<Vec<_>>());
+        let welded = weld(shared.len(), |at| [shared[at as usize].1]);
         let mut sums = vec![Vec3::ZERO; welded.firsts.len()];
-        shared.iter().zip(&welded.ids).for_each(|((at, _), id)| sums[*id as usize] += normals[*at]);
-        shared.iter().zip(&welded.ids).for_each(|((at, _), id)| normals[*at] = sums[*id as usize]);
-        normals.iter_mut().for_each(|normal| *normal = normal.normalize_or_zero());
-        normals
+        shared.iter().zip(&welded.ids).for_each(|((at, _), id)| sums[*id as usize] += normals[*at as usize]);
+        shared.iter().zip(&welded.ids).for_each(|((at, _), id)| normals[*at as usize] = sums[*id as usize]);
+        normals.into_iter().map(|normal| pack_normal(normal.normalize_or_zero())).collect()
     }
 
-    fn creased(&self, group: &Group) -> Part {
-        let mut corners = Corners::default();
-        for (run, _) in &group.runs {
-            for outline in self.outlines(run) {
-                self.triangles(outline, |triangle| {
-                    for [point, uv, _] in triangle.map(|at| outline[at]) {
-                        corners.vertex.push(point);
-                        corners.uvs.push(self.uvs.get(uv as usize).copied().unwrap_or_default());
-                        if group.painted {
-                            corners.colors.push(self.tint(point));
-                        }
+    fn creased(&self, group: Group) -> Part {
+        let (mut vertex, mut uvs) = (Vec::new(), Vec::new());
+        for (run, _) in group.runs {
+            for outline in run.outlines() {
+                self.triangles(&run.chunk, outline.clone(), |triangle| {
+                    let corners = triangle.map(|corner| outline.start + corner);
+                    vertex.extend(corners.map(|corner| run.chunk.points.at(corner)));
+                    if group.textured && !self.uvs.is_empty() {
+                        uvs.extend(corners.map(|corner| run.chunk.uvs.at(corner)));
                     }
                 });
             }
         }
-        corners.part(&self.points, group.material).0
+        let colors = if group.painted { Layer::Points(self.colors.as_slice().into()) } else { Layer::None };
+        Corners { vertex, uvs: Layer::Linked { list: self.uvs.as_slice().into(), links: Links::Own(uvs), rest: [0.0; 2] }, colors, ..Default::default() }.part(&self.points, group.material).0
     }
 
-    fn shaded(&self, group: &Group, made: &[Vec3]) -> Part {
-        let size = group.runs.iter().map(|(run, _)| self.corners(run).len()).sum();
-        let mut rows: Vec<[u32; 6]> = Vec::with_capacity(size);
-        let mut corners: Vec<u32> = Vec::with_capacity(size / 2 * 3);
-        for (run, first) in &group.runs {
-            let mut at = *first;
-            for outline in self.outlines(run) {
-                let start = rows.len() as u32;
-                self.triangles(outline, |triangle| corners.extend(triangle.map(|corner| start + corner as u32)));
-                for (corner, [point, uv, normal]) in outline.iter().enumerate().filter(|_| outline.len() > 2) {
-                    let [u, v] = self.uvs.get(*uv as usize).copied().unwrap_or_default().map(f32::to_bits);
-                    let [x, y, z] = self.normals.get(*normal as usize).copied().unwrap_or_else(|| made[at + corner].to_array()).map(f32::to_bits);
-                    rows.push([*point, u, v, x, y, z]);
+    fn shaded(&self, group: Group, made: &[u32]) -> Part {
+        let with_uvs = group.textured && !self.uvs.is_empty();
+        let mut welder = Welder::new();
+        let (mut indices, mut ids) = (Vec::new(), Vec::new());
+        let (mut from, mut uvs, mut normals): (Vec<u32>, Vec<[f32; 2]>, Vec<u32>) = Default::default();
+        for (run, first) in group.runs {
+            let start = run.corners().start;
+            for outline in run.outlines() {
+                ids.clear();
+                for corner in outline.clone() {
+                    let point = run.chunk.points.at(corner);
+                    let uv = if with_uvs { self.uvs.get(run.chunk.uvs.at(corner) as usize).copied().unwrap_or_default() } else { [0.0; 2] };
+                    let normal = self.normals.get(run.chunk.normals.at(corner) as usize).map_or_else(|| made[first + corner - start], |normal| *normal);
+                    let row = |point: u32, uv: [f32; 2], normal: u32| [point, uv[0].to_bits(), uv[1].to_bits(), normal];
+                    let (id, fresh) = welder.add(row(point, uv, normal), |id| row(from[id as usize], if with_uvs { uvs[id as usize] } else { [0.0; 2] }, normals[id as usize]));
+                    if fresh {
+                        from.push(point);
+                        normals.push(normal);
+                        if with_uvs {
+                            uvs.push(uv);
+                        }
+                    }
+                    ids.push(id);
                 }
-                at += outline.len();
+                self.triangles(&run.chunk, outline, |triangle| indices.extend(triangle.map(|corner| ids[corner])));
             }
         }
-        let welded = weld(&rows);
-        let kept = || welded.firsts.iter().map(|first| rows[*first as usize]);
+        drop(welder);
+        uvs.shrink_to_fit();
+        normals.shrink_to_fit();
+        indices.shrink_to_fit();
         Part {
-            positions: kept().map(|[point, ..]| self.points[point as usize]).collect(),
-            uvs: if self.uvs.is_empty() { Vec::new() } else { kept().map(|[_, u, v, ..]| [u, v].map(f32::from_bits)).collect() },
-            normals: kept().map(|[.., x, y, z]| [x, y, z].map(f32::from_bits)).collect(),
-            colors: if group.painted { kept().map(|[point, ..]| self.tint(point)).collect() } else { Vec::new() },
-            indices: corners.into_iter().map(|corner| welded.ids[corner as usize]).collect(),
+            positions: from.iter().map(|point| self.points[*point as usize]).collect(),
+            uvs,
+            normals,
+            colors: if group.painted { from.iter().map(|point| self.colors[*point as usize]).collect() } else { Vec::new() },
+            indices,
             material: Some(group.material),
             ..Default::default()
         }
     }
 
     fn lines(&self, group: &Group) -> Part {
-        let ends = group.runs.iter().flat_map(|(run, _)| self.outlines(run)).filter(|outline| outline.len() == 2).flatten();
-        let positions: Vec<[f32; 3]> = ends.map(|corner| self.points[corner[0] as usize]).collect();
+        let ends = group.runs.iter().flat_map(|(run, _)| run.outlines().filter(|outline| outline.len() == 2).flatten().map(|corner| run.chunk.points.at(corner)));
+        let positions: Vec<[f32; 3]> = ends.map(|point| self.points[point as usize]).collect();
         Part { indices: (0..positions.len() as u32).collect(), positions, shape: Shape::Lines, material: Some(group.material), ..Default::default() }
     }
 
-    fn tint(&self, point: u32) -> [f32; 4] {
-        let [r, g, b] = linear_color(self.colors[point as usize]);
-        [r, g, b, 1.0]
-    }
-
-    fn triangles(&self, outline: &[[u32; 3]], mut emit: impl FnMut([usize; 3])) {
-        let point = |at: usize| Vec3::from(self.points[outline[at][0] as usize]);
+    fn triangles(&self, faces: &Faces, outline: Range<usize>, mut emit: impl FnMut([usize; 3])) {
+        let point = |at: usize| Vec3::from(self.points[faces.points.at(outline.start + at) as usize]);
         match outline.len() {
             0..=2 => {}
             3 => emit([0, 1, 2]),
@@ -419,21 +490,30 @@ impl Geometry {
         }
     }
 
-    fn parts(&self, mesh: &Mesh, groups: &[Group]) -> Vec<Part> {
-        let corners = || mesh.runs.iter().flat_map(|run| self.corners(run));
-        let lacking = corners().any(|corner| corner[2] == NONE);
-        let creased = lacking && !self.smoothed && corners().all(|corner| corner[2] == NONE);
-        let made = if lacking && !creased { self.made_normals(mesh) } else { Vec::new() };
-        groups.par_iter().flat_map_iter(|group| [if creased { self.creased(group) } else { self.shaded(group, &made) }, self.lines(group)]).collect()
+    fn parts(&self, groups: Vec<Group>) -> Vec<Part> {
+        let (mut total, mut bare) = (0, 0);
+        for (run, _) in groups.iter().flat_map(|group| &group.runs) {
+            total += run.corners().len();
+            bare += run.corners().filter(|corner| run.chunk.normals.at(*corner) == NONE).count();
+        }
+        let creased = bare > 0 && !self.smoothed && bare == total;
+        let made = if bare > 0 && !creased { self.made_normals(&groups) } else { Vec::new() };
+        groups
+            .into_par_iter()
+            .flat_map_iter(|group| {
+                let lines = self.lines(&group);
+                [if creased { self.creased(group) } else { self.shaded(group, &made) }, lines]
+            })
+            .collect()
     }
 
-    fn groups<'a>(&self, mesh: &'a Mesh, import: &mut Import, palette: &[&ufbx::Material]) -> Vec<Group<'a>> {
-        let colorful = self.colorful(mesh);
+    fn groups(&self, mesh: Mesh, import: &mut Import, palette: &[&ufbx::Material]) -> Vec<Group> {
+        let colorful = self.colorful(&mesh);
         let mut places: HashMap<Option<usize>, usize> = HashMap::new();
         let mut groups: Vec<Group> = Vec::new();
         let mut first = 0;
         let fallback = mesh.runs.iter().find_map(|run| run.material);
-        for run in &mesh.runs {
+        for run in mesh.runs {
             let material = run.material.or(fallback);
             let place = *places.entry(material).or_insert_with(|| {
                 let source = material.map(|material| palette[material]);
@@ -442,11 +522,12 @@ impl Geometry {
                     Some(source) => import.material(source, painted),
                     None => import.default_material(painted),
                 };
-                groups.push(Group { runs: Vec::new(), material, painted });
+                groups.push(Group { runs: Vec::new(), material, painted, textured: import.builder.textured(material) });
                 groups.len() - 1
             });
+            let corners = run.corners().len();
             groups[place].runs.push((run, first));
-            first += self.corners(run).len();
+            first += corners;
         }
         groups
     }
@@ -481,7 +562,7 @@ fn from_blender(text: &[u8]) -> bool {
     text[..text.len().min(HEAD)].windows(7).any(|word| word == b"Blender")
 }
 
-fn build(geometry: Geometry, library: &[u8], builder: Builder, linear: bool) -> Result<File> {
+fn build(mut geometry: Geometry, library: &[u8], builder: Builder, linear: bool) -> Result<File> {
     let palette = palette(&geometry.materials, library)?;
     let mut materials: Vec<Option<&ufbx::Material>> = vec![None; geometry.materials.len()];
     for node in &palette.nodes {
@@ -494,23 +575,21 @@ fn build(geometry: Geometry, library: &[u8], builder: Builder, linear: bool) -> 
 
     let names: HashSet<String> = geometry.meshes.iter().map(|mesh| mesh.name.to_ascii_lowercase()).collect();
     let choosy = geometry.meshes.iter().any(|mesh| shown(&mesh.name, &names));
-    let meshes: Vec<&Mesh> = geometry.meshes.iter().filter(|mesh| !choosy || shown(&mesh.name, &names)).collect();
-    let groups: Vec<Vec<Group>> = meshes.iter().map(|mesh| geometry.groups(mesh, &mut import, &materials)).collect();
-    let parts: Vec<Vec<Part>> = meshes.par_iter().zip(&groups).map(|(mesh, groups)| geometry.parts(mesh, groups)).collect();
-    drop(groups);
+    let meshes = std::mem::take(&mut geometry.meshes).into_iter().filter(|mesh| !choosy || shown(&mesh.name, &names));
+    let groups: Vec<Vec<Group>> = meshes.map(|mesh| geometry.groups(mesh, &mut import, &materials)).collect();
+    let parts: Vec<Vec<Part>> = groups.into_par_iter().map(|groups| geometry.parts(groups)).collect();
     drop(geometry);
     let mut builder = import.builder;
     parts.into_iter().for_each(|parts| builder.show(0, parts));
     Ok(builder.finish())
 }
 
-pub fn read(mut bytes: Vec<u8>, folder: Option<&Path>) -> Result<File> {
-    join_lines(&mut bytes);
+pub fn read(input: Input, folder: Option<&Path>) -> Result<File> {
     let mut builder = Builder::new(folder, Mat4::IDENTITY);
-    let geometry = Geometry::read(&bytes)?;
+    let geometry = Geometry::read(&input)?;
     let library = library(&geometry.libraries, &mut builder);
-    let linear = from_blender(&bytes) || from_blender(&library);
-    drop(bytes);
+    let linear = from_blender(&input.head(HEAD)?) || from_blender(&library);
+    drop(input);
     build(geometry, &library, builder, linear)
 }
 
@@ -544,7 +623,7 @@ pub fn read_library(bytes: &[u8], folder: Option<&Path>) -> Result<File> {
     if names.is_empty() {
         bail!("this materials file has no materials in it");
     }
-    let geometry = Geometry::read(swatches(&names).as_bytes())?;
+    let geometry = Geometry::read(&Input::Memory(swatches(&names).into_bytes()))?;
     let mut file = build(geometry, bytes, Builder::new(folder, Mat4::IDENTITY), from_blender(bytes))?;
     file.swatches = names;
     Ok(file)
@@ -570,10 +649,11 @@ mod tests {
         for i in 0..60_000 {
             text += &format!("v {i}.0 0.0 0.0\nv {i}.0 1.0 0.0\nv {i}.0 0.0 1.0\nf -3 -2 -1\n");
         }
-        assert!(pieces(text.as_bytes()).len() > 1);
-        let geometry = Geometry::read(text.as_bytes()).unwrap();
+        let input = Input::Memory(text.into_bytes());
+        assert!(input.blocks().unwrap().len() > 1);
+        let geometry = Geometry::read(&input).unwrap();
         assert_eq!(geometry.meshes.len(), 1);
-        let used: Vec<u32> = geometry.meshes[0].runs.iter().flat_map(|run| geometry.corners(run)).map(|corner| corner[0]).collect();
+        let used: Vec<u32> = geometry.meshes[0].runs.iter().flat_map(|run| run.corners().map(|corner| run.chunk.points.at(corner))).collect();
         assert!(used.iter().copied().eq(0..180_000));
         assert!(geometry.points.iter().enumerate().all(|(at, point)| point[0] == (at / 3) as f32));
     }

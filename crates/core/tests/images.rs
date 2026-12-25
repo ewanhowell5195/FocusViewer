@@ -1,6 +1,7 @@
 mod common;
 
-use focusviewer::image::{Budget, Coverage, Feed, Pixels, Source, decode, decode_within, encode_png, fit, produce};
+use focusviewer::disk::Input;
+use focusviewer::image::{Budget, Coverage, Feed, Pixels, Source, decode, decode_from, decode_within, encode_png, fit, produce};
 
 fn pixel(pixels: &Pixels, x: u32, y: u32) -> [u8; 4] {
     let at = ((y * pixels.width + x) * 4) as usize;
@@ -300,6 +301,8 @@ fn images_shrink_the_same_while_they_are_read() {
             assert_eq!((small.width, small.height), (expected.width, expected.height), "{name} to {limit}");
             assert_eq!(small.rgba, expected.rgba, "{name} to {limit}");
             assert_eq!(coverage.unwrap_or_else(|| small.coverage()), whole.coverage(), "{name} to {limit}");
+            let within = Input::Memory([&[7; 9][..], bytes, &[7; 5]].concat());
+            assert_eq!(decode_from(within.window(9, bytes.len()).unwrap(), Some(limit), &Budget::default().share()).unwrap().0.rgba, expected.rgba, "{name} to {limit}");
         }
     }
     let square = Pixels { width: 4, height: 2, rgba: [[0; 4], [200, 100, 50, 200], [8; 4], [8; 4], [40; 4], [40; 4], [16; 4], [16; 4]].concat() };

@@ -1,4 +1,4 @@
-use crate::gltf::{Accessor, Animation, AnimationSampler, BufferView, Channel, Document, File, GuiLight, Image, Material, Mesh, Node, PbrMetallicRoughness, Primitive, Rows, Sampler, Scene, Skin, Target, Texture, TextureInfo, percent_decode};
+use crate::gltf::{Accessor, Animation, AnimationSampler, BufferView, Channel, Document, File, GuiLight, Image, Material, Mesh, Node, PACKED, PbrMetallicRoughness, Primitive, Rows, Sampler, Scene, Skin, Target, Texture, TextureInfo, percent_decode};
 use crate::image::{Feed, Source};
 use crate::scene::{SHADE, UNSURE_ALPHA};
 use bytemuck::NoUninit;
@@ -21,10 +21,10 @@ const IMAGE_EXTENSIONS: [&str; 10] = ["png", "jpg", "jpeg", "tga", "webp", "bmp"
 #[derive(Default)]
 pub struct Part {
     pub positions: Vec<[f32; 3]>,
-    pub normals: Vec<[f32; 3]>,
+    pub normals: Vec<u32>,
     pub shades: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
-    pub colors: Vec<[f32; 4]>,
+    pub colors: Vec<[u16; 4]>,
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
@@ -165,7 +165,7 @@ impl Builder {
             let mut attributes = HashMap::from([("POSITION".to_string(), self.accessor(part.positions, FLOAT, "VEC3"))]);
             let mut add = |name: &str, accessor: usize| attributes.insert(name.to_string(), accessor);
             if !part.normals.is_empty() {
-                add("NORMAL", self.accessor(part.normals, FLOAT, "VEC3"));
+                add("NORMAL", self.accessor(part.normals, PACKED, "SCALAR"));
             }
             if !part.shades.is_empty() {
                 add(SHADE, self.accessor(part.shades, FLOAT, "VEC3"));
@@ -174,7 +174,9 @@ impl Builder {
                 add("TEXCOORD_0", self.accessor(part.uvs, FLOAT, "VEC2"));
             }
             if !part.colors.is_empty() {
-                add("COLOR_0", self.accessor(part.colors, FLOAT, "VEC4"));
+                let colors = self.accessor(part.colors, USHORT, "VEC4");
+                self.document.accessors[colors].normalized = true;
+                add("COLOR_0", colors);
             }
             if !part.joints.is_empty() {
                 add("JOINTS_0", self.accessor(part.joints, USHORT, "VEC4"));
@@ -250,6 +252,13 @@ impl Builder {
     pub fn material(&mut self, material: Material) -> usize {
         self.document.materials.push(material);
         self.document.materials.len() - 1
+    }
+
+    pub fn textured(&self, material: usize) -> bool {
+        let material = &self.document.materials[material];
+        let pbr = &material.pbr_metallic_roughness;
+        let maps = [&pbr.base_color_texture, &pbr.metallic_roughness_texture, &material.normal_texture, &material.occlusion_texture, &material.emissive_texture];
+        maps.into_iter().any(Option::is_some)
     }
 
     fn image(&mut self, source: Source) -> usize {

@@ -1,4 +1,5 @@
 use super::builder::{Builder, Part, extend, linear, moved, placed, surface, z_up};
+use crate::geometry::pack_normal;
 use crate::gltf::{File, Node};
 use anyhow::{Result, anyhow, ensure};
 use dot_vox::{DotVoxData, Model, SceneNode};
@@ -75,7 +76,7 @@ fn parts(model: &Model, data: &DotVoxData, solid: &[bool], materials: &mut HashM
                             place[across] = (u + du) as f32 - middle[across];
                             place[down] = (v + dv) as f32 - middle[down];
                             part.positions.push(place);
-                            part.normals.push(normal);
+                            part.normals.push(pack_normal(normal));
                         }
                         let turn = if side == 1 { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
                         part.indices.extend(turn.map(|corner| first + corner));

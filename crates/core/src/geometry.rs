@@ -31,6 +31,10 @@ pub enum Kind {
     Shade = 3,
 }
 
+pub fn quantize(value: f32) -> u16 {
+    (value.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
+}
+
 pub fn pack(direction: Vec3, kind: Kind) -> u32 {
     let reach = direction.abs().element_sum();
     if kind == Kind::None || !reach.is_finite() || reach <= 0.0 {
@@ -43,6 +47,10 @@ pub fn pack(direction: Vec3, kind: Kind) -> u32 {
     }
     let [x, y] = at.to_array().map(|value| (value * MIDDLE + MIDDLE).round() as u32);
     x | y << 15 | (kind as u32) << 30
+}
+
+pub fn pack_normal(direction: impl Into<Vec3>) -> u32 {
+    pack(direction.into(), Kind::Right)
 }
 
 pub fn unpack(packed: u32) -> (Vec3, Kind) {

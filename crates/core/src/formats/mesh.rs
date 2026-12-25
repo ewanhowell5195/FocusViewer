@@ -1,6 +1,8 @@
 use super::builder::Part;
+use crate::geometry::pack_normal;
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
+use std::borrow::Cow;
 
 const WIDEST_FAN: usize = 256;
 
@@ -16,119 +18,207 @@ fn hash<const N: usize>(row: &[u32; N]) -> u64 {
     mixed ^ mixed >> 32
 }
 
-pub fn weld<const N: usize>(rows: &[[u32; N]]) -> Welded {
-    let size = (rows.len() * 2).next_power_of_two().max(16);
-    let mut table = vec![u32::MAX; size];
-    let mut firsts = Vec::new();
-    let ids = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
-            let mut slot = hash(row) as usize & (size - 1);
-            loop {
-                let id = table[slot];
-                if id == u32::MAX {
-                    table[slot] = firsts.len() as u32;
-                    firsts.push(index as u32);
-                    return table[slot];
-                }
-                if rows[firsts[id as usize] as usize] == *row {
-                    return id;
-                }
+pub struct Welder<const N: usize> {
+    table: Vec<u32>,
+    count: usize,
+}
+
+impl<const N: usize> Welder<N> {
+    pub fn new() -> Self {
+        Self { table: vec![u32::MAX; 1024], count: 0 }
+    }
+
+    pub fn add(&mut self, own: [u32; N], row: impl Fn(u32) -> [u32; N]) -> (u32, bool) {
+        if self.count * 3 > self.table.len() * 2 {
+            self.grow(&row);
+        }
+        let last = self.table.len() - 1;
+        let mut slot = hash(&own) as usize & last;
+        while self.table[slot] != u32::MAX {
+            let id = self.table[slot];
+            if row(id) == own {
+                return (id, false);
+            }
+            slot = (slot + 1) & last;
+        }
+        let id = self.count as u32;
+        self.table[slot] = id;
+        self.count += 1;
+        (id, true)
+    }
+
+    fn grow(&mut self, row: impl Fn(u32) -> [u32; N]) {
+        let size = self.table.len() * 2;
+        self.table = Vec::new();
+        self.table.resize(size, u32::MAX);
+        for id in 0..self.count as u32 {
+            let mut slot = hash(&row(id)) as usize & (size - 1);
+            while self.table[slot] != u32::MAX {
                 slot = (slot + 1) & (size - 1);
             }
+            self.table[slot] = id;
+        }
+    }
+}
+
+pub fn weld<const N: usize>(count: usize, row: impl Fn(u32) -> [u32; N]) -> Welded {
+    let mut welder = Welder::new();
+    let mut firsts = Vec::new();
+    let ids = (0..count as u32)
+        .map(|index| {
+            let (id, fresh) = welder.add(row(index), |id| row(firsts[id as usize]));
+            if fresh {
+                firsts.push(index);
+            }
+            id
         })
         .collect();
     Welded { ids, firsts }
 }
 
-pub fn weld_points(points: &[[f32; 3]]) -> Welded {
-    let rows: Vec<[u32; 3]> = points.par_iter().map(|point| point.map(|value| (value + 0.0).to_bits())).collect();
-    weld(&rows)
+pub fn place(point: [f32; 3]) -> [u32; 3] {
+    point.map(|value| (value + 0.0).to_bits())
 }
 
-fn shade(points: &[[f32; 3]], vertex: &[u32], crease: f32) -> Vec<[f32; 3]> {
-    let (ids, count) = if points.len() > vertex.len() {
-        let welded = weld_points(&pick(points, vertex.iter().map(|vertex| *vertex as usize)));
-        (welded.ids, welded.firsts.len())
-    } else {
-        let welded = weld_points(points);
-        (vertex.par_iter().map(|vertex| welded.ids[*vertex as usize]).collect(), welded.firsts.len())
+fn shade(points: &[[f32; 3]], vertex: &[u32], crease: f32) -> Vec<u32> {
+    let sparse = points.len() > vertex.len();
+    let welded = if sparse { weld(vertex.len(), |corner| place(points[vertex[corner as usize] as usize])) } else { weld(points.len(), |point| place(points[point as usize])) };
+    let count = welded.firsts.len();
+    let ids = if sparse || count < points.len() { welded.ids } else { Vec::new() };
+    let id = |corner: usize| match vertex[corner] {
+        _ if sparse => ids[corner] as usize,
+        point if ids.is_empty() => point as usize,
+        point => ids[point as usize] as usize,
     };
-    let faces: Vec<(Vec3, Vec3)> = vertex
-        .as_chunks::<3>()
-        .0
-        .par_iter()
-        .map(|triangle| {
-            let [a, b, c] = triangle.map(|vertex| Vec3::from(points[vertex as usize]));
-            let cross = (b - a).cross(c - a);
-            (cross, cross.normalize_or_zero())
-        })
-        .collect();
     let mut starts = vec![0u32; count + 1];
-    ids.iter().for_each(|id| starts[*id as usize + 1] += 1);
-    for i in 0..count {
-        starts[i + 1] += starts[i];
+    (0..vertex.len()).for_each(|corner| starts[id(corner)] += 1);
+    let mut total = 0;
+    for start in &mut starts {
+        total += *start;
+        *start = total;
     }
-    let mut at = starts.clone();
-    let mut around = vec![0u32; ids.len()];
-    for (corner, id) in ids.iter().enumerate() {
-        let slot = &mut at[*id as usize];
-        around[*slot as usize] = corner as u32;
-        *slot += 1;
+    let mut around = vec![0u32; vertex.len()];
+    for corner in (0..vertex.len()).rev() {
+        let start = &mut starts[id(corner)];
+        *start -= 1;
+        around[*start as usize] = corner as u32;
     }
+    let face = |corner: usize| {
+        let first = corner / 3 * 3;
+        let [a, b, c] = [0, 1, 2].map(|at| Vec3::from(points[vertex[first + at] as usize]));
+        let cross = (b - a).cross(c - a);
+        (cross, cross.normalize_or_zero())
+    };
     let limit = crease.to_radians().cos();
-    let fan = |id: u32| &around[starts[id as usize] as usize..starts[id as usize + 1] as usize];
-    ids.par_iter()
-        .enumerate()
-        .map(|(corner, id)| {
-            let own = faces[corner / 3].1;
-            let fan = fan(*id);
+    (0..vertex.len())
+        .into_par_iter()
+        .map(|corner| {
+            let own = face(corner).1;
+            let id = id(corner);
+            let fan = &around[starts[id] as usize..starts[id + 1] as usize];
             if fan.len() > WIDEST_FAN {
-                return own.to_array();
+                return pack_normal(own);
             }
-            let total: Vec3 = fan.iter().map(|other| faces[*other as usize / 3]).filter(|(_, normal)| normal.dot(own) >= limit).map(|(cross, _)| cross).sum();
+            let total: Vec3 = fan.iter().map(|other| face(*other as usize)).filter(|(_, normal)| normal.dot(own) >= limit).map(|(cross, _)| cross).sum();
             let normal = total.normalize_or_zero();
-            if normal == Vec3::ZERO { own.to_array() } else { normal.to_array() }
+            pack_normal(if normal == Vec3::ZERO { own } else { normal })
         })
         .collect()
 }
 
 #[derive(Default)]
-pub struct Corners {
-    pub vertex: Vec<u32>,
-    pub normals: Vec<[f32; 3]>,
-    pub uvs: Vec<[f32; 2]>,
-    pub colors: Vec<[f32; 4]>,
+pub enum Layer<'a, T: Clone> {
+    #[default]
+    None,
+    Corners(Vec<T>),
+    Faces(Vec<T>),
+    Points(Cow<'a, [T]>),
+    Linked { list: Cow<'a, [T]>, links: Links<'a>, rest: T },
 }
 
-impl Corners {
-    pub fn part(mut self, points: &[[f32; 3]], material: usize) -> (Part, Vec<u32>) {
-        if self.normals.len() != self.vertex.len() {
-            self.normals = shade(points, &self.vertex, CREASE);
+pub enum Links<'a> {
+    Own(Vec<u32>),
+    Column { rows: &'a [u32], width: usize, column: usize },
+}
+
+impl Links<'_> {
+    fn at(&self, corner: usize) -> usize {
+        match self {
+            Self::Own(list) => list[corner] as usize,
+            Self::Column { rows, width, column } => rows[corner * width + column] as usize,
         }
-        let rows: Vec<[u32; 8]> = (0..self.vertex.len())
-            .into_par_iter()
-            .map(|corner| {
-                let [x, y, z] = self.normals[corner].map(f32::to_bits);
-                let [u, v] = self.uvs.get(corner).copied().unwrap_or_default().map(f32::to_bits);
-                let [r, g, b, a] = self.colors.get(corner).copied().unwrap_or_default().map(|value| (value * 65535.0) as u16 as u32);
-                [self.vertex[corner], x, y, z, u, v, r << 16 | g, b << 16 | a]
-            })
-            .collect();
-        let welded = weld(&rows);
-        let at = || welded.firsts.iter().map(|corner| *corner as usize);
-        let vertex = pick(&self.vertex, at());
+    }
+}
+
+impl<T: Copy + Default> Layer<'_, T> {
+    fn filled(self) -> Self {
+        if self.is_none() { Self::None } else { self }
+    }
+
+    pub fn is_none(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Corners(list) | Self::Faces(list) => list.is_empty(),
+            Self::Points(list) => list.is_empty(),
+            Self::Linked { links, .. } => matches!(links, Links::Own(links) if links.is_empty()),
+        }
+    }
+
+    pub fn at(&self, corner: usize, point: u32) -> T {
+        match self {
+            Self::None => T::default(),
+            Self::Corners(list) => list[corner],
+            Self::Faces(list) => list[corner / 3],
+            Self::Points(list) => list[point as usize],
+            Self::Linked { list, links, rest } => list.get(links.at(corner)).copied().unwrap_or(*rest),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Corners<'a> {
+    pub vertex: Vec<u32>,
+    pub normals: Layer<'a, u32>,
+    pub uvs: Layer<'a, [f32; 2]>,
+    pub colors: Layer<'a, [u16; 4]>,
+}
+
+impl Corners<'_> {
+    pub fn part(self, points: &[[f32; 3]], material: usize) -> (Part, Vec<u32>) {
+        let mut vertex = self.vertex;
+        let (normals, uvs, colors) = (self.normals.filled(), self.uvs.filled(), self.colors.filled());
+        let made = if normals.is_none() { shade(points, &vertex, CREASE) } else { Vec::new() };
+        let normal = |corner: usize, point: u32| if normals.is_none() { made[corner] } else { normals.at(corner, point) };
+        let row = |corner: usize, point: u32, normal: u32| {
+            let [u, v] = uvs.at(corner, point).map(f32::to_bits);
+            let [r, g, b, a] = colors.at(corner, point).map(u32::from);
+            [point, normal, u, v, r << 16 | g, b << 16 | a]
+        };
+        let mut welder = Welder::new();
+        let (mut from, mut firsts, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+        for (corner, slot) in vertex.iter_mut().enumerate() {
+            let point = *slot;
+            let own = normal(corner, point);
+            let (id, fresh) = welder.add(row(corner, point, own), |id| row(firsts[id as usize] as usize, from[id as usize], kept[id as usize]));
+            if fresh {
+                from.push(point);
+                firsts.push(corner as u32);
+                kept.push(own);
+            }
+            *slot = id;
+        }
+        drop((welder, made));
+        let rows = || firsts.iter().zip(&from).map(|(corner, point)| (*corner as usize, *point));
         let part = Part {
-            positions: vertex.iter().map(|vertex| points[*vertex as usize]).collect(),
-            normals: pick(&self.normals, at()),
-            uvs: pick(&self.uvs, at()),
-            colors: pick(&self.colors, at()),
-            indices: welded.ids,
+            uvs: if uvs.is_none() { Vec::new() } else { rows().map(|(corner, point)| uvs.at(corner, point)).collect() },
+            colors: if colors.is_none() { Vec::new() } else { rows().map(|(corner, point)| colors.at(corner, point)).collect() },
+            normals: kept,
+            positions: from.iter().map(|point| points[*point as usize]).collect(),
+            indices: vertex,
             material: Some(material),
             ..Default::default()
         };
-        (part, vertex)
+        (part, from)
     }
 }
 
@@ -186,13 +276,10 @@ pub fn strongest(mut pairs: Vec<(u16, f32)>, spare: u16) -> ([u16; 4], [f32; 4])
     ([0, 1, 2, 3].map(|i| get(i).0), [0, 1, 2, 3].map(|i| get(i).1 / total))
 }
 
-pub fn pick<T: Copy>(from: &[T], at: impl Iterator<Item = usize>) -> Vec<T> {
-    if from.is_empty() { Vec::new() } else { at.map(|index| from[index]).collect() }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn area(points: &[Vec3]) -> f32 {
         let mut total = 0.0;
@@ -213,9 +300,18 @@ mod tests {
     fn creases_stay_sharp() {
         let p = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
         let triangles = [0u32, 1, 2, 0, 2, 3, 1, 4, 5, 1, 5, 2];
-        assert_eq!(weld_points(&shade(&p, &triangles, 30.0)).firsts.len(), 2);
-        assert_eq!(weld_points(&shade(&p, &triangles, 100.0)).firsts.len(), 4);
+        let normals = |crease| shade(&p, &triangles, crease).into_iter().collect::<HashSet<u32>>().len();
+        assert_eq!((normals(30.0), normals(100.0)), (2, 4));
         let corners = Corners { vertex: triangles.to_vec(), ..Default::default() };
         assert_eq!(corners.part(&p, 0).0.positions.len(), 8);
+    }
+
+    #[test]
+    fn welding_finds_every_repeat() {
+        let rows: Vec<[u32; 2]> = (0..50_000u32).map(|i| [i * 7919 % 9_000, i % 3]).collect();
+        let welded = weld(rows.len(), |at| rows[at as usize]);
+        assert_eq!(welded.firsts.len(), rows.iter().collect::<HashSet<_>>().len());
+        assert!(rows.iter().zip(&welded.ids).all(|(row, id)| rows[welded.firsts[*id as usize] as usize] == *row));
+        assert!(welded.firsts.iter().enumerate().all(|(id, first)| welded.ids[*first as usize] == id as u32));
     }
 }
