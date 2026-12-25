@@ -18,9 +18,6 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 fn tell_after(work: impl FnOnce() -> (Done, bool)) -> bool {
     let mut work = Some(work);
     let mut told = None;

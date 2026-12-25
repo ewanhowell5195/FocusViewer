@@ -10,7 +10,6 @@ license = "MPL-2.0"
 [workspace.dependencies]
 anyhow = "1"
 glam = "0.30"
-mimalloc = { version = "0.1", default-features = false }
 focusviewer = { path = "crates/core" }
 windows = "0.62"
 windows-core = "0.62"
