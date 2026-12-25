@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Folder, near3, positions};
+use common::{Folder, near3, points, positions};
 use focusviewer::gltf::GuiLight;
 use focusviewer::scene::{Alpha, BASE, Scene};
 use glam::{Vec2, Vec3};
@@ -44,7 +44,7 @@ fn plate(folder: &Folder, obj: &str) {
 }
 
 fn uv_at(scene: &Scene, position: Vec3) -> Vec2 {
-    Vec2::from(scene.vertices.iter().find(|vertex| near3(Vec3::from(vertex.position), position)).unwrap().uv0)
+    Vec2::from(points(scene).iter().find(|vertex| near3(Vec3::from(vertex.position), position)).unwrap().uv0)
 }
 
 fn texel(scene: &Scene) -> [u8; 4] {
@@ -59,7 +59,7 @@ fn every_obj_loader_opens_in_block_space() {
         let scene = open(&folder, json!({ "loader": loader }));
         assert_eq!(scene.triangles, 2, "{loader}");
         assert!(near3(scene.low, [-0.5, -0.5, 0.5]) && near3(scene.high, [0.5, 0.5, 0.5]), "{loader}: {:?} {:?}", scene.low, scene.high);
-        assert!(scene.vertices.iter().all(|vertex| near3(Vec3::from(vertex.normal), Vec3::NEG_Z)), "{loader}");
+        assert!(points(&scene).iter().all(|vertex| near3(Vec3::from(vertex.normal), Vec3::NEG_Z)), "{loader}");
         assert!(scene.problems.is_empty(), "{loader}: {:?}", scene.problems);
         assert_eq!(texel(&scene), [90, 90, 90, 255], "{loader}");
     }
@@ -125,7 +125,7 @@ fn each_face_is_as_see_through_as_its_part_of_the_texture() {
 #[test]
 fn unshaded_and_glowing_faces_are_lit_from_above() {
     let folder = pack("obj-shade");
-    let lit = |extra: Value| Vec3::from(thumbnail(&folder, extra).vertices[0].normal);
+    let lit = |extra: Value| Vec3::from(points(&thumbnail(&folder, extra))[0].normal);
     assert!(!near3(lit(json!({})), Vec3::Y));
     assert!(near3(lit(json!({ "shade_quads": false })), Vec3::Y));
     assert!(near3(lit(json!({ "diffuseLighting": false })), Vec3::Y));
@@ -195,7 +195,7 @@ fn obj_faces_follow_the_rules_of_the_loaders() {
     let relative = triangles(&format!("{POINTS}usemtl paint\nf -4/-4/-1 -3/-3/-1 \\\n-2/-2/-1 -1/-1/-1\n"));
     assert_eq!(relative.triangles, 2, "negative numbers count back and lines continue");
     let bare = triangles(&format!("{POINTS}usemtl paint\nf 1 2 3\n"));
-    assert!(near3(Vec3::from(bare.vertices[0].normal), Vec3::NEG_Z), "faces without normals are flat");
+    assert!(near3(Vec3::from(points(&bare)[0].normal), Vec3::NEG_Z), "faces without normals are flat");
     let wide = triangles(&format!("{POINTS}v 0 0.5 0\nusemtl paint\nf 1 2 3 4 5\n"));
     assert_eq!(wide.triangles, 2, "only four corners are used");
     let unpainted = triangles(&format!("{POINTS}f 1 2 3\n{FACE}"));

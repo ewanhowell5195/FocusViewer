@@ -272,9 +272,9 @@ fn three_ds_meshes_and_materials() {
     assert!(near(rows[0][0], 2.0), "{rows:?}");
     assert_eq!(common::used_materials(&scene).len(), 3, "ungrouped faces use the default material");
     assert!(scene.problems.is_empty(), "{:?}", scene.problems);
-    let flat_normals = scene.vertices.len();
+    let flat_normals = scene.vertices;
     let smooth = parse(max_file("lost.png", true), "smooth.3ds");
-    assert!(smooth.vertices.len() <= flat_normals);
+    assert!(smooth.vertices <= flat_normals);
     assert!(smooth.problems.iter().any(|problem| problem.contains("lost.png")), "{:?}", smooth.problems);
 }
 

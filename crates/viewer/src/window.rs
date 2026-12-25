@@ -770,7 +770,7 @@ impl Viewer {
         self.shown = None;
         self.painted = None;
         self.loading = false;
-        let vertices = scene.vertices.len();
+        let vertices = scene.vertices;
         let names = listed_names(&scene);
         self.hidden.retain(|name| names.contains(name));
         let quality = Quality::viewer(scene.triangles);

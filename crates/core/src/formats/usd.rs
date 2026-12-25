@@ -1,6 +1,6 @@
 use super::builder::{Builder, Edge, Look, Part, Shape, Shift, Track, colored, extend, moved, placed, plain, sheared, shift_uv, surface, z_up};
 use super::mesh::{Corners, strongest, triangulate};
-use super::{names, recognise, unpack};
+use super::{names, unpack};
 use crate::gltf::{File, Material, Node, TextureInfo};
 use crate::image::Feed;
 use anyhow::{Context, Result, anyhow};
@@ -904,7 +904,7 @@ pub fn read(bytes: Vec<u8>, path: Option<&Path>) -> Result<File> {
     let folder = path.and_then(Path::parent);
     let mut entries = HashMap::new();
     let mut main = format!("{}.usd", path.and_then(Path::file_stem).map_or("model".into(), |stem| stem.to_string_lossy().replace(['[', ']', ':'], "_")));
-    if recognise(&bytes, "usdz") == "usdz" {
+    if bytes.starts_with(b"PK\x03\x04") {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
         let names: Vec<String> = names(&archive).into_iter().filter(|name| !name.is_empty() && !name.ends_with('/')).collect();
         main = names.iter().find(|name| [".usdc", ".usda", ".usd"].iter().any(|end| name.to_ascii_lowercase().ends_with(end))).context("the file has no model in it")?.clone();

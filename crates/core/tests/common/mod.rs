@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use focusviewer::geometry::unpack;
 use focusviewer::scene::{Alpha, Scene, Topology};
 use glam::Vec3;
 use std::path::{Path, PathBuf};
@@ -84,8 +85,35 @@ pub fn size(scene: &Scene) -> Vec3 {
     scene.high - scene.low
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Point {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv0: [f32; 2],
+    pub color: [u16; 4],
+}
+
+pub fn points(scene: &Scene) -> Vec<Point> {
+    let mut out = Vec::new();
+    for piece in &scene.pieces {
+        let direction = |list: &[u32], at: usize| list.get(at).map_or([0.0; 3], |packed| unpack(*packed).0.to_array());
+        out.extend((0..piece.count).map(|at| Point {
+            position: piece.positions[at],
+            normal: direction(&piece.normals, at),
+            uv0: piece.uvs.get(at).copied().unwrap_or_default(),
+            color: piece.colors.get(at).copied().unwrap_or([u16::MAX; 4]),
+        }));
+    }
+    out
+}
+
+pub fn corners(scene: &Scene) -> Vec<Point> {
+    let points = points(scene);
+    scene.pieces.iter().flat_map(|piece| piece.indices.iter()).map(|index| points[index as usize]).collect()
+}
+
 pub fn positions(scene: &Scene) -> Vec<Vec3> {
-    scene.vertices.iter().map(|vertex| Vec3::from(vertex.position)).collect()
+    points(scene).iter().map(|vertex| Vec3::from(vertex.position)).collect()
 }
 
 pub fn triangle_batches(scene: &Scene) -> usize {
@@ -112,7 +140,7 @@ pub fn alphas(scene: &Scene) -> Vec<Alpha> {
 }
 
 pub fn colors(scene: &Scene) -> Vec<[f32; 4]> {
-    scene.vertices.iter().map(|vertex| vertex.color.map(|value| value as f32 / 65535.0)).collect()
+    points(scene).iter().map(|vertex| vertex.color.map(|value| value as f32 / 65535.0)).collect()
 }
 
 pub fn base64(bytes: &[u8]) -> String {

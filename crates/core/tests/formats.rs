@@ -1,3 +1,5 @@
+use focusviewer::disk::Input;
+use focusviewer::geometry::STREAMS;
 use focusviewer::gpu::Gpu;
 use focusviewer::render::{Renderer, thumbnail};
 use focusviewer::scene::Scene;
@@ -68,7 +70,7 @@ fn every_fixture_loads() {
 #[test]
 fn every_fixture_reads_the_same_each_time() {
     let layout = |path: &Path| {
-        let file = focusviewer::formats::read(std::fs::read(path).unwrap(), Some(path)).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
+        let file = focusviewer::formats::read(Input::open(path).unwrap(), Some(path)).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
         let primitives: Vec<Vec<Option<usize>>> = file.document.meshes.iter().map(|mesh| mesh.primitives.iter().map(|primitive| primitive.material).collect()).collect();
         let channels: Vec<Vec<(Option<usize>, String)>> = file.document.animations.iter().map(|animation| animation.channels.iter().map(|channel| (channel.target.node, channel.target.path.clone())).collect()).collect();
         (primitives, channels)
@@ -79,6 +81,20 @@ fn every_fixture_reads_the_same_each_time() {
         for _ in 0..8 {
             assert_eq!(layout(&path), first, "{}", fixture.path);
         }
+    }
+}
+
+#[test]
+fn every_fixture_reads_the_same_in_parts_as_in_one_go() {
+    for fixture in FIXTURES {
+        let path = models().join(fixture.path);
+        let load = |input: Input| Scene::load(input, Some(&path), false, false).unwrap_or_else(|error| panic!("{}: {error:#}", fixture.path));
+        let (parts, whole) = (load(Input::disk(&path).unwrap()), load(Input::Memory(std::fs::read(&path).unwrap())));
+        assert_eq!((parts.triangles, parts.vertices, parts.index_bytes, parts.images.len()), (whole.triangles, whole.vertices, whole.index_bytes, whole.images.len()), "{}", fixture.path);
+        for (a, b) in parts.pieces.iter().zip(&whole.pieces) {
+            assert!((0..STREAMS).all(|stream| a.stream(stream) == b.stream(stream)) && a.indices.bytes() == b.indices.bytes(), "{}", fixture.path);
+        }
+        assert!(parts.images.iter().zip(&whole.images).all(|(a, b)| a.as_ref().map(|pixels| &pixels.rgba) == b.as_ref().map(|pixels| &pixels.rgba)), "{}", fixture.path);
     }
 }
 

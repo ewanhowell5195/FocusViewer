@@ -5,6 +5,8 @@ use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+const UPLOAD: usize = 4 << 20;
+
 pub struct Gpu {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
@@ -43,6 +45,26 @@ impl Gpu {
         let mut buffer = None;
         unsafe { self.device.CreateBuffer(&desc, Some(&initial), Some(&mut buffer)).context("the model is too large for the graphics card")? };
         made(buffer)
+    }
+
+    pub fn empty(&self, size: usize, bind: D3D11_BIND_FLAG) -> Result<ID3D11Buffer> {
+        let desc = D3D11_BUFFER_DESC { ByteWidth: u32::try_from(size).context("the model is too large for the graphics card")?, Usage: D3D11_USAGE_DEFAULT, BindFlags: bind.0 as u32, ..Default::default() };
+        let mut buffer = None;
+        unsafe { self.device.CreateBuffer(&desc, None, Some(&mut buffer)).context("the model is too large for the graphics card")? };
+        made(buffer)
+    }
+
+    pub fn place(&self, buffer: &ID3D11Buffer, at: usize, data: &[u8]) {
+        for (step, part) in data.chunks(UPLOAD).enumerate() {
+            let start = (at + step * UPLOAD) as u32;
+            let area = D3D11_BOX { left: start, right: start + part.len() as u32, top: 0, bottom: 1, front: 0, back: 1 };
+            unsafe {
+                self.context.UpdateSubresource(buffer, 0, Some(&area), part.as_ptr() as *const c_void, 0, 0);
+                if part.len() == UPLOAD {
+                    self.context.Flush();
+                }
+            }
+        }
     }
 
     pub fn dynamic(&self, size: usize, bind: D3D11_BIND_FLAG, stride: u32) -> Result<ID3D11Buffer> {

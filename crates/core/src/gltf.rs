@@ -1,15 +1,22 @@
+use crate::disk::Input;
 use crate::image::{self, Pixels, Source};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use bytemuck::{NoUninit, cast_slice};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::{Deref, Range};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 const GLB_MAGIC: &[u8] = b"glTF";
 const CHUNK_JSON: u32 = 0x4e4f534a;
 const CHUNK_BIN: u32 = 0x004e4942;
 const MAX_DECODED_BYTES: usize = 1 << 31;
+const WINDOW: usize = 1 << 20;
 
 const SUPPORTED: [&str; 23] = [
     "EXT_mesh_gpu_instancing",
@@ -314,13 +321,45 @@ pub enum GuiLight {
     World,
 }
 
+pub trait Rows: Send + Sync {
+    fn bytes(&self) -> &[u8];
+}
+
+impl<T: NoUninit + Send + Sync> Rows for Vec<T> {
+    fn bytes(&self) -> &[u8] {
+        cast_slice(self)
+    }
+}
+
+enum Bytes<'a> {
+    Part(Cow<'a, [u8]>),
+    Shared(Arc<dyn Rows>, Range<usize>),
+}
+
+impl Deref for Bytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Part(bytes) => bytes,
+            Self::Shared(rows, range) => &rows.bytes()[range.clone()],
+        }
+    }
+}
+
+#[derive(Default)]
+struct Held {
+    rows: Mutex<Option<Arc<dyn Rows>>>,
+    users: AtomicUsize,
+}
+
 pub struct File {
     pub document: Document,
     folder: Option<PathBuf>,
-    bytes: Vec<u8>,
+    input: Input,
     glb_binary: Option<(usize, usize)>,
-    buffers: Vec<Option<Vec<u8>>>,
-    unpacked: HashMap<usize, Vec<u8>>,
+    buffers: Vec<Option<Input>>,
+    held: Vec<Held>,
     made: Vec<Source>,
     pub problems: Vec<String>,
     pub swatches: Vec<String>,
@@ -329,10 +368,6 @@ pub struct File {
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
-}
-
-fn slice(bytes: &[u8], offset: usize, length: usize) -> Option<&[u8]> {
-    bytes.get(offset..offset.checked_add(length)?)
 }
 
 pub fn decode_base64(text: &str) -> Result<Vec<u8>> {
@@ -421,43 +456,47 @@ fn read_uint(bytes: &[u8], component: u32) -> u32 {
 }
 
 impl File {
-    pub fn parse(bytes: Vec<u8>, folder: Option<&Path>) -> Result<Self> {
+    pub fn parse(mut input: Input, folder: Option<&Path>) -> Result<Self> {
         let mut glb_binary = None;
         let mut document = None;
-        if bytes.starts_with(GLB_MAGIC) {
-            let version = u32_at(&bytes, 4).context("the file is cut short")?;
+        let head = input.head(12)?;
+        if head.starts_with(GLB_MAGIC) {
+            let version = u32_at(&head, 4).context("the file is cut short")?;
             ensure!(version == 2, "glTF version {version} files are not supported");
             let mut at = 12;
-            while let (Some(length), Some(kind)) = (u32_at(&bytes, at), u32_at(&bytes, at + 4)) {
-                let body = slice(&bytes, at + 8, length as usize).context("the file is cut short")?;
+            while let Ok(chunk) = input.part(at, 8) {
+                let (length, kind) = (u32_at(&chunk, 0).unwrap_or(0), u32_at(&chunk, 4).unwrap_or(0));
+                ensure!(at + 8 + length as usize <= input.len(), "the file is cut short");
                 match kind {
-                    CHUNK_JSON if document.is_none() => document = Some(serde_json::from_slice(body).context("the glTF JSON could not be read")?),
+                    CHUNK_JSON if document.is_none() => document = Some(serde_json::from_slice(&input.part(at + 8, length as usize)?).context("the glTF JSON could not be read")?),
                     CHUNK_BIN if glb_binary.is_none() => glb_binary = Some((at + 8, length as usize)),
                     _ => {}
                 }
                 at += 8 + (length as usize).next_multiple_of(4);
             }
         } else {
+            let bytes = std::mem::replace(&mut input, Input::Memory(Vec::new())).all()?;
             let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
             document = Some(serde_json::from_slice(text).context("the glTF JSON could not be read")?);
         }
         let document: Document = document.context("the file has no glTF JSON")?;
         let unsupported: Vec<&str> = document.extensions_required.iter().map(String::as_str).filter(|name| !SUPPORTED.contains(name)).collect();
         ensure!(unsupported.is_empty(), "this model needs glTF features that are not supported: {}", unsupported.join(", "));
-        let mut file = Self { document, folder: folder.map(Path::to_path_buf), bytes, glb_binary, buffers: Vec::new(), unpacked: HashMap::new(), made: Vec::new(), problems: Vec::new(), swatches: Vec::new(), gui: None };
-        file.buffers = file.document.buffers.par_iter().map(|buffer| buffer.uri.as_deref().map(|uri| file.load_uri(uri)).transpose()).collect::<Result<_>>()?;
-        file.unpacked = file.unpack_meshopt()?;
+        let held = document.buffer_views.iter().map(|_| Held::default()).collect();
+        let mut file = Self { document, folder: folder.map(Path::to_path_buf), input, glb_binary, buffers: Vec::new(), held, made: Vec::new(), problems: Vec::new(), swatches: Vec::new(), gui: None };
+        file.buffers = file.document.buffers.par_iter().map(|buffer| buffer.uri.as_deref().map(|uri| file.open_uri(uri)).transpose()).collect::<Result<_>>()?;
         Ok(file)
     }
 
-    pub fn made(document: Document, buffers: Vec<Option<Vec<u8>>>, made: Vec<Source>, problems: Vec<String>) -> Self {
-        Self { document, folder: None, bytes: Vec::new(), glb_binary: None, buffers, unpacked: HashMap::new(), made, problems, swatches: Vec::new(), gui: None }
+    pub fn made(document: Document, views: Vec<Arc<dyn Rows>>, made: Vec<Source>, problems: Vec<String>) -> Self {
+        let held = views.into_iter().map(|rows| Held { rows: Mutex::new(Some(rows)), users: AtomicUsize::new(0) }).collect();
+        Self { document, folder: None, input: Input::Memory(Vec::new()), glb_binary: None, buffers: Vec::new(), held, made, problems, swatches: Vec::new(), gui: None }
     }
 
     pub fn release(&mut self) {
-        self.bytes = Vec::new();
+        self.input = Input::Memory(Vec::new());
         self.buffers = Vec::new();
-        self.unpacked = HashMap::new();
+        self.held = Vec::new();
     }
 
     pub fn sources(&self) -> Vec<PathBuf> {
@@ -470,52 +509,85 @@ impl File {
         linked.chain(made).collect()
     }
 
-    fn load_uri(&self, uri: &str) -> Result<Vec<u8>> {
-        if let Some(data) = uri.strip_prefix("data:") {
-            let (kind, body) = data.split_once(',').context("a data URI has no data")?;
-            return if kind.ends_with(";base64") { decode_base64(body) } else { Ok(percent_bytes(body)) };
-        }
+    fn embedded(uri: &str) -> Result<Option<Vec<u8>>> {
+        let Some(data) = uri.strip_prefix("data:") else { return Ok(None) };
+        let (kind, body) = data.split_once(',').context("a data URI has no data")?;
+        if kind.ends_with(";base64") { decode_base64(body).map(Some) } else { Ok(Some(percent_bytes(body))) }
+    }
+
+    fn linked<T>(&self, uri: &str, open: impl Fn(&Path) -> std::io::Result<T>) -> Result<T> {
         let name = percent_decode(uri);
         let path = Path::new(&name);
         ensure!(path.components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir | Component::ParentDir)) && !name.contains(':'), "\"{name}\" is not a relative path");
         let folder = self.folder.as_ref().with_context(|| format!("\"{name}\" is a separate file, which cannot be read from here"))?;
-        crate::disk::read(folder.join(path)).with_context(|| format!("\"{name}\" could not be read"))
+        open(&folder.join(path)).with_context(|| format!("\"{name}\" could not be read"))
     }
 
-    fn buffer(&self, index: usize) -> Result<&[u8]> {
-        match self.buffers.get(index) {
-            Some(Some(data)) => Ok(data),
-            Some(None) if index == 0 => {
-                let (offset, length) = self.glb_binary.context("the model's binary data is missing")?;
-                Ok(&self.bytes[offset..offset + length])
+    fn open_uri(&self, uri: &str) -> Result<Input> {
+        match Self::embedded(uri)? {
+            Some(bytes) => Ok(Input::Memory(bytes)),
+            None => self.linked(uri, Input::open),
+        }
+    }
+
+    fn part(&self, buffer: usize, offset: usize, length: usize) -> Result<Cow<'_, [u8]>> {
+        match self.buffers.get(buffer) {
+            Some(Some(input)) => Ok(input.part(offset, length)?),
+            Some(None) if buffer == 0 => {
+                let (start, size) = self.glb_binary.context("the model's binary data is missing")?;
+                ensure!(offset.checked_add(length).is_some_and(|end| end <= size), "the binary data is cut short");
+                Ok(self.input.part(start + offset, length)?)
             }
-            _ => Err(anyhow!("buffer {index} is missing")),
+            _ => Err(anyhow!("buffer {buffer} is missing")),
         }
     }
 
-    pub fn view(&self, index: usize) -> Result<&[u8]> {
-        if let Some(data) = self.unpacked.get(&index) {
-            return Ok(data);
-        }
+    fn view(&self, index: usize, range: Option<Range<usize>>) -> Result<Bytes<'_>> {
         let view = self.document.buffer_views.get(index).with_context(|| format!("buffer view {index} is missing"))?;
-        slice(self.buffer(view.buffer)?, view.byte_offset, view.byte_length).with_context(|| format!("buffer view {index} is out of range"))
+        let outside = || format!("buffer view {index} is out of range");
+        let packed = ["EXT_meshopt_compression", "KHR_meshopt_compression"].iter().map(|name| &view.extensions[*name]).find(|value| value.is_object());
+        let mut rows = self.held[index].rows.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(packed) = packed
+            && rows.is_none()
+        {
+            *rows = Some(Arc::new(self.unpack_view(packed).with_context(|| format!("buffer view {index} could not be unpacked"))?));
+        }
+        match &*rows {
+            Some(rows) => {
+                let length = rows.bytes().len();
+                let range = range.unwrap_or(0..length);
+                ensure!(range.start <= range.end && range.end <= length, outside());
+                Ok(Bytes::Shared(rows.clone(), range))
+            }
+            None => {
+                let range = range.unwrap_or(0..view.byte_length);
+                ensure!(range.start <= range.end && range.end <= view.byte_length, outside());
+                Ok(Bytes::Part(self.part(view.buffer, view.byte_offset.saturating_add(range.start), range.len()).with_context(outside)?))
+            }
+        }
     }
 
-    fn unpack_meshopt(&self) -> Result<HashMap<usize, Vec<u8>>> {
-        self.document
-            .buffer_views
-            .par_iter()
-            .enumerate()
-            .filter_map(|(index, view)| {
-                let packed = ["EXT_meshopt_compression", "KHR_meshopt_compression"].iter().map(|name| &view.extensions[*name]).find(|value| value.is_object())?;
-                Some(self.unpack_view(packed).with_context(|| format!("buffer view {index} could not be unpacked")).map(|data| (index, data)))
-            })
-            .collect()
+    fn view_of(&self, accessor: usize) -> Option<&Held> {
+        self.held.get(self.document.accessors.get(accessor)?.buffer_view?)
+    }
+
+    pub fn expect(&self, accessor: usize) {
+        if let Some(held) = self.view_of(accessor) {
+            held.users.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn finish(&self, accessor: usize) {
+        if let Some(held) = self.view_of(accessor)
+            && held.users.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            held.rows.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
     }
 
     fn unpack_view(&self, packed: &Value) -> Result<Vec<u8>> {
         let packed = Meshopt::deserialize(packed)?;
-        let source = slice(self.buffer(packed.buffer)?, packed.byte_offset, packed.byte_length).context("the packed data is out of range")?;
+        let source = self.part(packed.buffer, packed.byte_offset, packed.byte_length).context("the packed data is out of range")?;
         let (count, stride) = (packed.count, packed.byte_stride);
         let size = count.checked_mul(stride).filter(|size| *size <= MAX_DECODED_BYTES).context("the packed data is too large")?;
         let mut out = vec![0u8; size];
@@ -555,21 +627,23 @@ impl File {
         let accessor = self.accessor(index)?;
         let size = component_size(accessor.component_type)? * component_count(&accessor.shape)?;
         if let Some(view) = accessor.buffer_view {
-            let data = self.view(view)?;
-            let stride = self.document.buffer_views[view].byte_stride.filter(|stride| *stride > 0).unwrap_or(size);
-            if accessor.count > 0 {
-                let end = (accessor.count - 1).checked_mul(stride).and_then(|last| last.checked_add(accessor.byte_offset)?.checked_add(size));
-                ensure!(end.is_some_and(|end| end <= data.len()), "accessor {index} is out of range");
-            }
-            for i in 0..accessor.count {
-                let at = accessor.byte_offset + i * stride;
-                each(i, &data[at..at + size]);
+            let stride = self.document.buffer_views.get(view).with_context(|| format!("buffer view {view} is missing"))?.byte_stride.filter(|stride| *stride > 0).unwrap_or(size);
+            let window = (WINDOW / stride).max(1);
+            for first in (0..accessor.count).step_by(window) {
+                let rows = window.min(accessor.count - first);
+                let place = || Some(((first + rows - 1).checked_mul(stride)?.checked_add(accessor.byte_offset)?.checked_add(size)?, accessor.byte_offset + first * stride));
+                let (end, start) = place().with_context(|| format!("accessor {index} is out of range"))?;
+                let data = self.view(view, Some(start..end)).with_context(|| format!("accessor {index} is out of range"))?;
+                for i in 0..rows {
+                    each(first + i, &data[i * stride..i * stride + size]);
+                }
             }
         }
         if let Some(sparse) = &accessor.sparse {
             let index_size = component_size(sparse.indices.component_type)?;
-            let indices = self.view(sparse.indices.buffer_view)?.get(sparse.indices.byte_offset..).context("sparse indices are out of range")?;
-            let values = self.view(sparse.values.buffer_view)?.get(sparse.values.byte_offset..).context("sparse values are out of range")?;
+            let (indices, values) = (self.view(sparse.indices.buffer_view, None)?, self.view(sparse.values.buffer_view, None)?);
+            let indices = indices.get(sparse.indices.byte_offset..).context("sparse indices are out of range")?;
+            let values = values.get(sparse.values.byte_offset..).context("sparse values are out of range")?;
             ensure!(sparse.count <= indices.len() / index_size && sparse.count <= values.len() / size, "accessor {index} has too few sparse values");
             for i in 0..sparse.count {
                 let target = read_uint(&indices[i * index_size..], sparse.indices.component_type) as usize;
@@ -586,17 +660,48 @@ impl File {
         Ok(count)
     }
 
-    pub fn floats<const N: usize>(&self, index: usize) -> Result<Vec<[f32; N]>> {
+    pub fn count(&self, index: usize) -> Result<usize> {
+        self.checked_count(index)
+    }
+
+    pub fn each_float<const N: usize>(&self, index: usize, fill: [f32; N], mut each: impl FnMut(usize, [f32; N])) -> Result<()> {
         let accessor = self.accessor(index)?;
         let (component, normalized) = (accessor.component_type, accessor.normalized);
         let step = component_size(component)?;
         let present = component_count(&accessor.shape)?.min(N);
-        let mut out = vec![[0.0; N]; self.checked_count(index)?];
+        if accessor.buffer_view.is_none() {
+            (0..self.checked_count(index)?).for_each(|i| each(i, std::array::from_fn(|c| if c < present { 0.0 } else { fill[c] })));
+        }
         self.visit(index, |i, bytes| {
+            let mut row = fill;
             for c in 0..present {
-                out[i][c] = read_float(&bytes[c * step..], component, normalized);
+                row[c] = read_float(&bytes[c * step..], component, normalized);
             }
-        })?;
+            each(i, row);
+        })
+    }
+
+    pub fn each_uint<const N: usize>(&self, index: usize, mut each: impl FnMut(usize, [u32; N])) -> Result<()> {
+        let accessor = self.accessor(index)?;
+        let component = accessor.component_type;
+        ensure!(component != 5126, "accessor {index} should hold whole numbers");
+        let step = component_size(component)?;
+        let present = component_count(&accessor.shape)?.min(N);
+        if accessor.buffer_view.is_none() {
+            (0..self.checked_count(index)?).for_each(|i| each(i, [0; N]));
+        }
+        self.visit(index, |i, bytes| {
+            let mut row = [0; N];
+            for c in 0..present {
+                row[c] = read_uint(&bytes[c * step..], component);
+            }
+            each(i, row);
+        })
+    }
+
+    pub fn floats<const N: usize>(&self, index: usize) -> Result<Vec<[f32; N]>> {
+        let mut out = vec![[0.0; N]; self.checked_count(index)?];
+        self.each_float(index, [0.0; N], |i, row| out[i] = row)?;
         Ok(out)
     }
 
@@ -614,37 +719,14 @@ impl File {
         Ok(out)
     }
 
-    pub fn colors(&self, index: usize) -> Result<Vec<[f32; 4]>> {
-        let opaque = component_count(&self.accessor(index)?.shape)? < 4;
-        let mut colors = self.floats::<4>(index)?;
-        if opaque {
-            colors.iter_mut().for_each(|color| color[3] = 1.0);
-        }
-        Ok(colors)
-    }
-
-    pub fn uints<const N: usize>(&self, index: usize) -> Result<Vec<[u32; N]>> {
-        let accessor = self.accessor(index)?;
-        let component = accessor.component_type;
-        ensure!(component != 5126, "accessor {index} should hold whole numbers");
-        let step = component_size(component)?;
-        let present = component_count(&accessor.shape)?.min(N);
-        let mut out = vec![[0; N]; self.checked_count(index)?];
-        self.visit(index, |i, bytes| {
-            for c in 0..present {
-                out[i][c] = read_uint(&bytes[c * step..], component);
-            }
-        })?;
-        Ok(out)
-    }
-
     pub fn draco(&self, primitive: &Primitive) -> Result<Option<DracoMesh>> {
         let extension = &primitive.extensions["KHR_draco_mesh_compression"];
         if !extension.is_object() {
             return Ok(None);
         }
         let info = Draco::deserialize(extension)?;
-        let mut buffer = draco_core::DecoderBuffer::new(self.view(info.buffer_view)?);
+        let packed = self.view(info.buffer_view, None)?;
+        let mut buffer = draco_core::DecoderBuffer::new(&packed);
         let mut mesh = draco_core::Mesh::new();
         draco_core::MeshDecoder::new().decode(&mut buffer, &mut mesh).map_err(|error| anyhow!("the Draco geometry could not be read: {error}"))?;
         Ok(Some(DracoMesh { mesh, ids: info.attributes }))
@@ -654,22 +736,30 @@ impl File {
         if self.made.is_empty() { image::decode(&self.image_bytes(&self.document.images[index])?) } else { image::produce(&self.made, index) }
     }
 
-    fn image_bytes(&self, image: &Image) -> Result<std::borrow::Cow<'_, [u8]>> {
+    fn image_bytes(&self, image: &Image) -> Result<Bytes<'_>> {
         match (image.buffer_view, &image.uri) {
-            (Some(view), _) => Ok(self.view(view)?.into()),
-            (None, Some(uri)) => Ok(self.load_uri(uri)?.into()),
+            (Some(view), _) => self.view(view, None),
+            (None, Some(uri)) => Ok(Bytes::Part(match Self::embedded(uri)? {
+                Some(bytes) => bytes.into(),
+                None => self.linked(uri, |path| std::fs::read(path))?.into(),
+            })),
             _ => Err(anyhow!("an image has no data")),
         }
     }
 }
 
 impl DracoMesh {
-    pub fn floats<const N: usize>(&self, name: &str) -> Option<Vec<[f32; N]>> {
-        let attribute = self.mesh.attribute_by_unique_id(*self.ids.get(name)?)?;
+    pub fn points(&self) -> usize {
+        self.mesh.num_points()
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.ids.get(name).and_then(|id| self.mesh.attribute_by_unique_id(*id)).is_some_and(|attribute| attribute.num_components() > 0)
+    }
+
+    pub fn each<const N: usize>(&self, name: &str, fill: [f32; N], mut each: impl FnMut(usize, [f32; N])) {
+        let Some(attribute) = self.ids.get(name).and_then(|id| self.mesh.attribute_by_unique_id(*id)) else { return };
         let present = (attribute.num_components() as usize).min(N);
-        if present == 0 {
-            return None;
-        }
         let scale = if attribute.normalized() || name.starts_with("COLOR") {
             match attribute.data_type() {
                 draco_core::DataType::Int8 => 127.0,
@@ -681,9 +771,8 @@ impl DracoMesh {
         } else {
             1.0
         };
-        let fill = if name.starts_with("COLOR") { 1.0 } else { 0.0 };
         let values = attribute.read_f32s(self.mesh.num_points(), present);
-        Some(values.chunks_exact(present).map(|row| std::array::from_fn(|c| row.get(c).map_or(fill, |value| value / scale))).collect())
+        values.chunks_exact(present).enumerate().for_each(|(at, row)| each(at, std::array::from_fn(|c| row.get(c).map_or(fill[c], |value| value / scale))));
     }
 
     pub fn indices(&self) -> Vec<u32> {

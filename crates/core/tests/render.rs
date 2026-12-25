@@ -1,7 +1,8 @@
 mod render_kit;
 
 use focusviewer::camera::Camera;
-use focusviewer::render::{Model, Options, Quality, cells, thumbnail};
+use focusviewer::geometry::Span;
+use focusviewer::render::{Model, Options, Quality, Wire, cells, thumbnail};
 use glam::Vec2;
 use render_kit::*;
 use serde_json::json;
@@ -861,4 +862,34 @@ fn the_software_device_reads_back_what_was_drawn() {
     assert_eq!(bytes.len(), 5 * 3 * 4);
     assert!(bytes.chunks(4).all(|pixel| pixel == [0, 128, 255, 255]), "{:?}", &bytes[..4]);
     assert_eq!(focusviewer::gpu::bytes_of(&[1u32, 2]), [1, 0, 0, 0, 2, 0, 0, 0]);
+}
+
+#[test]
+fn every_way_of_storing_triangles_draws_the_same() {
+    let smooth = Mesh::sphere(1.0, 300, 240);
+    let mut scattered = Mesh::sphere(1.0, 300, 240);
+    let rows: Vec<[u32; 3]> = scattered.indices.as_chunks::<3>().0.to_vec();
+    let half = rows.len() / 2;
+    scattered.indices = (0..half).flat_map(|at| [rows[at], rows[rows.len() - 1 - at]]).flatten().collect();
+    let shot = |mesh: &Mesh, alpha: &str| {
+        let mut gltf = Gltf::default();
+        gltf.place(&Mesh::cube(0.4), json!({ "pbrMetallicRoughness": { "baseColorFactor": [1, 0, 0, 1] } }), [-1.6, 0.0, 0.0], [1.0; 3]);
+        gltf.place(mesh, json!({ "alphaMode": alpha, "pbrMetallicRoughness": { "baseColorFactor": [0, 0, 1, 0.5] } }), [0.0; 3], [1.0; 3]);
+        gltf.place(&Mesh::cube(0.4), json!({ "pbrMetallicRoughness": { "baseColorFactor": [0, 1, 0, 1] } }), [1.6, 0.0, 0.0], [1.0; 3]);
+        let mut scene = gltf.scene();
+        let spans: Vec<Span> = scene.batches.iter().flat_map(|batch| batch.spans.clone()).collect();
+        let mut renderer = renderer();
+        let mut model = upload(&mut renderer, &mut scene);
+        let view = view(&model, &scene, SIZE);
+        (spans, draw(&mut renderer, &mut model, &view, &PLAIN, 1, SIZE), draw(&mut renderer, &mut model, &view, &wired(Wire::Front), 1, SIZE))
+    };
+    for alpha in ["OPAQUE", "BLEND"] {
+        let (narrow, plain, wires) = shot(&smooth, alpha);
+        let (wide, scattered, scattered_wires) = shot(&scattered, alpha);
+        assert!(narrow.len() == 4 && narrow.iter().all(|span| !span.wide), "{narrow:?}");
+        assert!(wide.len() == 3 && wide.iter().filter(|span| span.wide).count() == 1, "{wide:?}");
+        plain.save(&format!("spans_{alpha}"));
+        assert!([[255, 0, 0], [0, 255, 0]].iter().all(|cube| plain.count(|pixel| (0..3).all(|c| (pixel[c] > 60) == (cube[c] > 0))) > 40), "{alpha}: both cubes show");
+        assert!(plain.changed(&scattered, 2) == 0 && wires.changed(&scattered_wires, 2) == 0, "{alpha}: {} {}", plain.changed(&scattered, 2), wires.changed(&scattered_wires, 2));
+    }
 }

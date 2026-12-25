@@ -1,6 +1,7 @@
 pub mod camera;
 pub mod disk;
 pub mod formats;
+pub mod geometry;
 pub mod gltf;
 pub mod gpu;
 pub mod image;

@@ -136,7 +136,6 @@ fn header(bytes: &[u8]) -> Result<(Encoding, Vec<Element>, usize)> {
 struct Vertices {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
-    uvs: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
 }
 
@@ -146,7 +145,6 @@ fn read_vertices(input: &mut Input, element: &Element) -> Result<Vertices> {
     let find = |names: &[&str]| element.properties.iter().position(|property| property.count.is_none() && names.contains(&property.name.as_str()));
     let place = [find(&["x"]), find(&["y"]), find(&["z"])];
     let normal = [find(&["nx", "normal_x"]), find(&["ny", "normal_y"]), find(&["nz", "normal_z"])];
-    let uv = [find(&["s", "u", "texture_u", "s0", "u0"]), find(&["t", "v", "texture_v", "t0", "v0"])];
     let color = [find(&["red", "r", "diffuse_red"]), find(&["green", "g", "diffuse_green"]), find(&["blue", "b", "diffuse_blue"])];
     let alpha = find(&["alpha", "a", "diffuse_alpha"]);
     let grey = find(&["intensity", "gray", "grey"]);
@@ -171,9 +169,6 @@ fn read_vertices(input: &mut Input, element: &Element) -> Result<Vertices> {
         if normal.iter().all(Option::is_some) {
             out.normals.push(three(normal));
         }
-        if let [Some(u), Some(v)] = uv {
-            out.uvs.push([row[u] as f32, 1.0 - row[v] as f32]);
-        }
         if let [Some(r), Some(g), Some(b)] = color {
             out.colors.push([tint(r), tint(g), tint(b), alpha.map_or(1.0, |slot| (row[slot] / element.properties[slot].kind.full()) as f32)]);
         } else if splat.iter().all(Option::is_some) {
@@ -192,17 +187,14 @@ fn read_vertices(input: &mut Input, element: &Element) -> Result<Vertices> {
 #[derive(Default)]
 struct Faces {
     indices: Vec<u32>,
-    uvs: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
 }
 
 fn read_faces(input: &mut Input, element: &Element, points: &[[f32; 3]], strips: bool) -> Result<Faces> {
     let mut out = Faces::default();
     let mut ring: Vec<u32> = Vec::new();
-    let mut corners: Vec<f32> = Vec::new();
     for _ in 0..element.count {
         ring.clear();
-        corners.clear();
         let mut color = None;
         for property in &element.properties {
             let Some(count) = property.count else {
@@ -220,10 +212,8 @@ fn read_faces(input: &mut Input, element: &Element, points: &[[f32; 3]], strips:
             ensure!(count >= 0.0 && count < input.bytes.len() as f64, "a face has an impossible number of corners");
             for _ in 0..count as usize {
                 let value = input.next(property.kind)?;
-                match property.name.as_str() {
-                    "vertex_indices" | "vertex_index" => ring.push(if value < 0.0 { u32::MAX } else { value as u32 }),
-                    "texcoord" => corners.push(value as f32),
-                    _ => {}
+                if matches!(property.name.as_str(), "vertex_indices" | "vertex_index") {
+                    ring.push(if value < 0.0 { u32::MAX } else { value as u32 });
                 }
             }
         }
@@ -237,9 +227,6 @@ fn read_faces(input: &mut Input, element: &Element, points: &[[f32; 3]], strips:
         let outline: Vec<Vec3> = ring.iter().map(|index| Vec3::from(points[*index as usize])).collect();
         triangulate(&outline, |triangle| {
             out.indices.extend(triangle.map(|corner| ring[corner]));
-            if corners.len() == ring.len() * 2 {
-                out.uvs.extend(triangle.map(|corner| [corners[corner * 2], 1.0 - corners[corner * 2 + 1]]));
-            }
             out.colors.extend(color);
         });
     }
@@ -264,17 +251,16 @@ pub fn read(bytes: &[u8]) -> Result<File> {
     let mut builder = Builder::new(None, Mat4::IDENTITY);
     let painted = !vertices.colors.is_empty() || !faces.colors.is_empty();
     let material = builder.material(if painted { colored() } else { plain() });
-    let Vertices { positions, normals, uvs, colors } = vertices;
+    let Vertices { positions, normals, colors } = vertices;
     let triangles = faces.indices;
     let part = if triangles.is_empty() {
-        Part { positions, normals, uvs, colors, shape: Shape::Points, material: Some(material), ..Default::default() }
-    } else if !normals.is_empty() && faces.uvs.is_empty() && faces.colors.is_empty() {
-        Part { positions, normals, uvs, colors, indices: triangles, material: Some(material), ..Default::default() }
+        Part { positions, normals, colors, shape: Shape::Points, material: Some(material), ..Default::default() }
+    } else if !normals.is_empty() && faces.colors.is_empty() {
+        Part { positions, normals, colors, indices: triangles, material: Some(material), ..Default::default() }
     } else {
         let source = || triangles.iter().map(|index| *index as usize);
-        let uvs = if faces.uvs.len() == triangles.len() { faces.uvs } else { pick(&uvs, source()) };
         let colors = if faces.colors.is_empty() { pick(&colors, source()) } else { (0..triangles.len()).map(|corner| faces.colors[corner / 3]).collect() };
-        Corners { normals: pick(&normals, source()), uvs, colors, vertex: triangles }.part(&positions, material).0
+        Corners { normals: pick(&normals, source()), colors, vertex: triangles, ..Default::default() }.part(&positions, material).0
     };
     builder.show(0, vec![part]);
     Ok(builder.finish())

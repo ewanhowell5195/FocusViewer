@@ -16,12 +16,15 @@ mod vox;
 pub(crate) use builder::linear_color;
 pub use minecraft::java::{Strip, strip};
 
+use crate::disk::Input;
 use crate::gltf::File;
 use anyhow::{Context, Result, bail};
 use glam::Vec3;
 use serde_json::Value;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+
+const HEAD: usize = 4096;
 
 pub struct Format {
     pub extension: &'static str,
@@ -104,22 +107,21 @@ pub fn model_json(bytes: &[u8]) -> bool {
     json_kind(bytes).is_some()
 }
 
-fn recognise(bytes: &[u8], extension: &str) -> &'static str {
-    let head = &bytes[..bytes.len().min(4096)];
+fn recognise(head: &[u8], length: usize, extension: &str) -> &'static str {
     let holds = |what: &[u8]| head.windows(what.len()).any(|window| window == what);
     let start = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head).trim_ascii_start();
     match start {
-        _ if bytes.starts_with(b"glTF") => "glb",
+        _ if head.starts_with(b"glTF") => "glb",
         _ if extension == "jem" || extension == "jpm" => "optifine",
         _ if extension == "bbmodel" || start.starts_with(b"<lz>") || (start.starts_with(b"{") && holds(b"\"model_format\"")) => "bbmodel",
-        _ if bytes.starts_with(b"Kaydara FBX") => "fbx",
-        _ if bytes.starts_with(b"VOX ") => "vox",
-        _ if bytes.starts_with(b"PXR-USDC") => "usdc",
-        _ if bytes.starts_with(b"#usda") => "usda",
-        _ if bytes.starts_with(b"PK\x03\x04") => if extension == "3mf" || holds(b"3dmodel") || holds(b"[Content_Types]") { "3mf" } else { "usdz" },
-        _ if bytes.starts_with(b"ply\n") || bytes.starts_with(b"ply\r") => "ply",
-        _ if stl::is_binary(bytes) => "stl",
-        [b'{', ..] if extension == "json" || !holds(b"\"asset\"") => json_kind(bytes).unwrap_or("gltf"),
+        _ if head.starts_with(b"Kaydara FBX") => "fbx",
+        _ if head.starts_with(b"VOX ") => "vox",
+        _ if head.starts_with(b"PXR-USDC") => "usdc",
+        _ if head.starts_with(b"#usda") => "usda",
+        _ if head.starts_with(b"PK\x03\x04") => if extension == "3mf" || holds(b"3dmodel") || holds(b"[Content_Types]") { "3mf" } else { "usdz" },
+        _ if head.starts_with(b"ply\n") || head.starts_with(b"ply\r") => "ply",
+        _ if stl::is_binary(head, length) => "stl",
+        [b'{', ..] if extension == "json" || !holds(b"\"asset\"") => "json",
         [b'{', ..] => "gltf",
         [b'<', ..] => "dae",
         _ if start.starts_with(b"solid") && extension != "obj" => "stl",
@@ -163,11 +165,19 @@ fn facing(direction: &str) -> Vec3 {
     }
 }
 
-pub fn read(bytes: Vec<u8>, path: Option<&Path>) -> Result<File> {
+pub fn read(input: Input, path: Option<&Path>) -> Result<File> {
     let extension = path.and_then(Path::extension).map(|extension| extension.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let folder = path.and_then(Path::parent);
-    match recognise(&bytes, &extension) {
-        "glb" | "gltf" => File::parse(bytes, folder),
+    let mut kind = recognise(&input.head(HEAD)?, input.len(), &extension);
+    if kind == "glb" {
+        return File::parse(input, folder);
+    }
+    let bytes = input.all()?;
+    if kind == "json" {
+        kind = json_kind(&bytes).unwrap_or("gltf");
+    }
+    match kind {
+        "gltf" => File::parse(Input::Memory(bytes), folder),
         "fbx" => fbx::read(&bytes, folder),
         "obj" => obj::read(bytes, folder),
         "mtl" => obj::read_library(&bytes, folder),

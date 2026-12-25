@@ -1,11 +1,12 @@
-use crate::gltf::{Accessor, Animation, AnimationSampler, BufferView, Channel, Document, File, GuiLight, Image, Material, Mesh, Node, PbrMetallicRoughness, Primitive, Sampler, Scene, Skin, Target, Texture, TextureInfo, percent_decode};
+use crate::gltf::{Accessor, Animation, AnimationSampler, BufferView, Channel, Document, File, GuiLight, Image, Material, Mesh, Node, PbrMetallicRoughness, Primitive, Rows, Sampler, Scene, Skin, Target, Texture, TextureInfo, percent_decode};
 use crate::image::{Feed, Source};
 use crate::scene::{SHADE, UNSURE_ALPHA};
-use bytemuck::{NoUninit, cast_slice};
+use bytemuck::NoUninit;
 use glam::{Mat4, Quat, Vec3};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const FLOAT: u32 = 5126;
 const UINT: u32 = 5125;
@@ -70,7 +71,7 @@ pub struct Track {
 
 pub struct Builder {
     document: Document,
-    buffers: Vec<Option<Vec<u8>>>,
+    rows: Vec<Arc<dyn Rows>>,
     images: Vec<Source>,
     files: HashMap<String, usize>,
     folder: Option<PathBuf>,
@@ -144,14 +145,14 @@ pub fn guess_cutout(material: &mut Material) {
 impl Builder {
     pub fn new(folder: Option<&Path>, root: Mat4) -> Self {
         let document = Document { nodes: vec![placed(root)], ..Default::default() };
-        Self { document, buffers: Vec::new(), images: Vec::new(), files: HashMap::new(), folder: folder.map(Path::to_path_buf), problems: Vec::new(), gui: None }
+        Self { document, rows: Vec::new(), images: Vec::new(), files: HashMap::new(), folder: folder.map(Path::to_path_buf), problems: Vec::new(), gui: None }
     }
 
-    fn accessor<T: NoUninit>(&mut self, rows: &[T], component_type: u32, shape: &str) -> usize {
-        let bytes: Vec<u8> = cast_slice(rows).to_vec();
-        self.document.buffer_views.push(BufferView { buffer: self.buffers.len(), byte_length: bytes.len(), ..Default::default() });
-        self.buffers.push(Some(bytes));
-        self.document.accessors.push(Accessor { buffer_view: Some(self.document.buffer_views.len() - 1), component_type, count: rows.len(), shape: shape.into(), ..Default::default() });
+    fn accessor<T: NoUninit + Send + Sync>(&mut self, mut rows: Vec<T>, component_type: u32, shape: &str) -> usize {
+        rows.shrink_to_fit();
+        self.document.buffer_views.push(BufferView::default());
+        self.document.accessors.push(Accessor { buffer_view: Some(self.rows.len()), component_type, count: rows.len(), shape: shape.into(), ..Default::default() });
+        self.rows.push(Arc::new(rows));
         self.document.accessors.len() - 1
     }
 
@@ -161,36 +162,36 @@ impl Builder {
             if part.positions.is_empty() || (part.indices.is_empty() && part.shape != Shape::Points) {
                 continue;
             }
-            let mut attributes = HashMap::from([("POSITION".to_string(), self.accessor(&part.positions, FLOAT, "VEC3"))]);
+            let mut attributes = HashMap::from([("POSITION".to_string(), self.accessor(part.positions, FLOAT, "VEC3"))]);
             let mut add = |name: &str, accessor: usize| attributes.insert(name.to_string(), accessor);
             if !part.normals.is_empty() {
-                add("NORMAL", self.accessor(&part.normals, FLOAT, "VEC3"));
+                add("NORMAL", self.accessor(part.normals, FLOAT, "VEC3"));
             }
             if !part.shades.is_empty() {
-                add(SHADE, self.accessor(&part.shades, FLOAT, "VEC3"));
+                add(SHADE, self.accessor(part.shades, FLOAT, "VEC3"));
             }
             if !part.uvs.is_empty() {
-                add("TEXCOORD_0", self.accessor(&part.uvs, FLOAT, "VEC2"));
+                add("TEXCOORD_0", self.accessor(part.uvs, FLOAT, "VEC2"));
             }
             if !part.colors.is_empty() {
-                add("COLOR_0", self.accessor(&part.colors, FLOAT, "VEC4"));
+                add("COLOR_0", self.accessor(part.colors, FLOAT, "VEC4"));
             }
             if !part.joints.is_empty() {
-                add("JOINTS_0", self.accessor(&part.joints, USHORT, "VEC4"));
-                add("WEIGHTS_0", self.accessor(&part.weights, FLOAT, "VEC4"));
+                add("JOINTS_0", self.accessor(part.joints, USHORT, "VEC4"));
+                add("WEIGHTS_0", self.accessor(part.weights, FLOAT, "VEC4"));
             }
             let targets = part
                 .targets
-                .iter()
+                .into_iter()
                 .map(|target| {
-                    let mut shift = HashMap::from([("POSITION".to_string(), self.accessor(&target.positions, FLOAT, "VEC3"))]);
+                    let mut shift = HashMap::from([("POSITION".to_string(), self.accessor(target.positions, FLOAT, "VEC3"))]);
                     if !target.normals.is_empty() {
-                        shift.insert("NORMAL".to_string(), self.accessor(&target.normals, FLOAT, "VEC3"));
+                        shift.insert("NORMAL".to_string(), self.accessor(target.normals, FLOAT, "VEC3"));
                     }
                     shift
                 })
                 .collect();
-            let indices = (!part.indices.is_empty()).then(|| self.accessor(&part.indices, UINT, "SCALAR"));
+            let indices = (!part.indices.is_empty()).then(|| self.accessor(part.indices, UINT, "SCALAR"));
             primitives.push(Primitive { attributes, indices, material: part.material, mode: part.shape as u32, targets, extensions: Value::Null });
         }
         if primitives.is_empty() {
@@ -228,7 +229,7 @@ impl Builder {
 
     pub fn skin(&mut self, joints: Vec<usize>, inverse: &[Mat4]) -> usize {
         let rows: Vec<[f32; 16]> = inverse.iter().map(Mat4::to_cols_array).collect();
-        let inverse_bind_matrices = Some(self.accessor(&rows, FLOAT, "MAT4"));
+        let inverse_bind_matrices = Some(self.accessor(rows, FLOAT, "MAT4"));
         self.document.skins.push(Skin { joints, inverse_bind_matrices });
         self.document.skins.len() - 1
     }
@@ -241,7 +242,7 @@ impl Builder {
         for track in tracks {
             animation.channels.push(Channel { sampler: animation.samplers.len(), target: Target { node: Some(track.node), path: track.path.into() } });
             let interpolation = track.step.then(|| "STEP".into());
-            animation.samplers.push(AnimationSampler { input: self.accessor(&track.times, FLOAT, "SCALAR"), output: self.accessor(&track.values, FLOAT, "SCALAR"), interpolation });
+            animation.samplers.push(AnimationSampler { input: self.accessor(track.times, FLOAT, "SCALAR"), output: self.accessor(track.values, FLOAT, "SCALAR"), interpolation });
         }
         self.document.animations.push(animation);
     }
@@ -346,7 +347,7 @@ impl Builder {
     }
 
     pub fn finish(self) -> File {
-        let mut file = File::made(self.document, self.buffers, self.images, self.problems);
+        let mut file = File::made(self.document, self.rows, self.images, self.problems);
         file.gui = self.gui;
         file
     }

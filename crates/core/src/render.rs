@@ -1,13 +1,15 @@
 use crate::camera::{Camera, View};
 use crate::gltf::GuiLight;
 use crate::formats::linear_color;
+use crate::geometry::{COLORS, NORMAL, POSITION, SECOND_UV, SKIN, STREAMS, STRIDES, Span, TANGENT, UV};
 use crate::gpu::{Gpu, bytes_of, made};
 use crate::image::Pixels;
 use crate::picture::Shot;
-use crate::scene::{Alpha, Batch, Material, Morph, Motion, SLOTS, Sampling, Scene, SkinVertex, TICKS_PER_SECOND, Topology, Vertex, Wrap};
+use crate::scene::{Alpha, Batch, Material, Morph, Motion, SLOTS, Sampling, Scene, TICKS_PER_SECOND, Topology, Wrap};
 use anyhow::{Context, Result};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use rayon::prelude::*;
+use std::cell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::c_void;
@@ -239,8 +241,7 @@ struct Sorted {
 }
 
 pub struct Model {
-    vertices: ID3D11Buffer,
-    skin: Option<ID3D11Buffer>,
+    streams: [Option<ID3D11Buffer>; STREAMS],
     indices: ID3D11Buffer,
     joints: Option<(ID3D11Buffer, ID3D11ShaderResourceView)>,
     joint_starts: Vec<u32>,
@@ -310,6 +311,8 @@ struct Targets {
 
 pub struct Renderer {
     pub gpu: Gpu,
+    blank: ID3D11Buffer,
+    wide: cell::Cell<bool>,
     vs_model: ID3D11VertexShader,
     vs_model_skinned: ID3D11VertexShader,
     vs_shadow: ID3D11VertexShader,
@@ -355,8 +358,8 @@ pub struct Renderer {
     targets: Option<Targets>,
 }
 
-fn layout_element(name: PCSTR, index: u32, format: DXGI_FORMAT, slot: u32) -> D3D11_INPUT_ELEMENT_DESC {
-    D3D11_INPUT_ELEMENT_DESC { SemanticName: name, SemanticIndex: index, Format: format, InputSlot: slot, AlignedByteOffset: D3D11_APPEND_ALIGNED_ELEMENT, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, InstanceDataStepRate: 0 }
+fn layout_element(name: PCSTR, index: u32, format: DXGI_FORMAT, slot: usize) -> D3D11_INPUT_ELEMENT_DESC {
+    D3D11_INPUT_ELEMENT_DESC { SemanticName: name, SemanticIndex: index, Format: format, InputSlot: slot as u32, AlignedByteOffset: D3D11_APPEND_ALIGNED_ELEMENT, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, InstanceDataStepRate: 0 }
 }
 
 fn halton(index: u32, base: u32) -> f32 {
@@ -536,6 +539,29 @@ fn surfaces(gpu: &Gpu, scene: &Scene, views: &[Option<ID3D11ShaderResourceView>]
         .collect()
 }
 
+fn upload_geometry(gpu: &Gpu, scene: &mut Scene) -> Result<([Option<ID3D11Buffer>; STREAMS], ID3D11Buffer)> {
+    let pieces = std::mem::take(&mut scene.pieces);
+    let mut streams = [const { None }; STREAMS];
+    for (stream, buffer) in streams.iter_mut().enumerate() {
+        let morphs = stream == POSITION || (stream == NORMAL && scene.morphs.iter().any(Morph::has_normals));
+        if morphs || pieces.iter().any(|piece| !piece.stream(stream).is_empty()) {
+            *buffer = Some(gpu.empty(scene.vertices * STRIDES[stream], D3D11_BIND_VERTEX_BUFFER)?);
+        }
+    }
+    let indices = gpu.empty(scene.index_bytes, D3D11_BIND_INDEX_BUFFER)?;
+    for mut piece in pieces {
+        for (stream, buffer) in streams.iter().enumerate() {
+            let Some(buffer) = buffer else { continue };
+            let (start, size) = (piece.first as usize * STRIDES[stream], piece.count * STRIDES[stream]);
+            let fill = if piece.stream(stream).is_empty() { vec![if stream == COLORS { u8::MAX } else { 0 }; size] } else { Vec::new() };
+            gpu.place(buffer, start, if fill.is_empty() { piece.stream(stream) } else { &fill });
+            piece.free(stream);
+        }
+        gpu.place(&indices, piece.index_start, piece.indices.bytes());
+    }
+    Ok((streams, indices))
+}
+
 fn shadow_maps(gpu: &Gpu, size: u32, slices: u32) -> Result<(ID3D11ShaderResourceView, Vec<ID3D11DepthStencilView>)> {
     let shadow_texture = gpu.texture(
         &D3D11_TEXTURE2D_DESC {
@@ -582,9 +608,8 @@ impl Model {
         let views = texture_views(gpu, scene, quality.texture_limit)?;
         let surfaces = surfaces(gpu, scene, &views)?;
 
-        let vertices = gpu.buffer(bytes_of(&scene.vertices), D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT)?;
-        let skin = (!scene.skin.is_empty()).then(|| gpu.buffer(bytes_of(&scene.skin), D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_IMMUTABLE)).transpose()?;
-        let indices = gpu.buffer(bytes_of(&scene.indices), D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_IMMUTABLE)?;
+        let sorted = Sorted::new(gpu, scene)?;
+        let (streams, indices) = upload_geometry(gpu, scene)?;
 
         let mut joint_starts = Vec::new();
         let mut joint_count = 0u32;
@@ -592,7 +617,7 @@ impl Model {
             joint_starts.push(joint_count);
             joint_count += skin.joints.len() as u32;
         }
-        let joints = (skin.is_some() && joint_count > 0)
+        let joints = (streams[SKIN].is_some() && joint_count > 0)
             .then(|| -> Result<_> {
                 let buffer = gpu.dynamic(joint_count as usize * 64, D3D11_BIND_SHADER_RESOURCE, 64)?;
                 let view = gpu.view(&buffer.cast()?, None)?;
@@ -602,11 +627,9 @@ impl Model {
 
         let (shadows, shadow_slices) = shadow_maps(gpu, quality.shadow_size, quality.directions as u32)?;
 
-        let sorted = Sorted::new(gpu, scene)?;
         let batches = std::mem::take(&mut scene.batches);
         let mut model = Self {
-            vertices,
-            skin,
+            streams,
             indices,
             joints,
             joint_starts,
@@ -640,20 +663,16 @@ impl Model {
             let matrices: Vec<Mat4> = scene.rig.skins.iter().flat_map(|skin| skin.matrices(&pose.globals)).collect();
             gpu.write(buffer, &matrices)?;
         }
-        let mut blended: Vec<Vertex> = Vec::new();
         for morph in &scene.morphs {
-            self.morph(gpu, morph, &pose.weights[morph.node], &mut blended);
+            let (positions, normals) = morph.apply(&pose.weights[morph.node]);
+            for (stream, data) in [(POSITION, bytes_of(&positions)), (NORMAL, bytes_of(&normals))] {
+                if let Some(buffer) = &self.streams[stream] {
+                    gpu.place(buffer, morph.first_vertex * STRIDES[stream], data);
+                }
+            }
         }
         self.globals = pose.globals;
         Ok(())
-    }
-
-    fn morph(&self, gpu: &Gpu, morph: &Morph, weights: &[f32], blended: &mut Vec<Vertex>) {
-        blended.resize(morph.vertex_count(), Vertex::default());
-        morph.apply(weights, blended);
-        let start = (morph.first_vertex * size_of::<Vertex>()) as u32;
-        let area = D3D11_BOX { left: start, right: start + size_of_val(blended.as_slice()) as u32, top: 0, bottom: 1, front: 0, back: 1 };
-        unsafe { gpu.context.UpdateSubresource(&self.vertices, 0, Some(&area), blended.as_ptr() as *const c_void, 0, 0) };
     }
 
     pub fn flips(&self) -> bool {
@@ -741,15 +760,19 @@ impl Sorted {
     fn new(gpu: &Gpu, scene: &Scene) -> Result<Option<Self>> {
         let mut triangles = Vec::new();
         let mut materials = Vec::new();
-        for batch in scene.batches.iter().filter(|batch| batch_sorts(batch, scene.materials[batch.material].alpha)) {
-            let range = batch.first_index as usize..(batch.first_index + batch.index_count) as usize;
-            triangles.extend_from_slice(scene.indices[range].as_chunks::<3>().0);
-            materials.resize(triangles.len(), batch.material as u32);
+        let mut centers = Vec::new();
+        for piece in &scene.pieces {
+            let batch = &scene.batches[piece.batch];
+            if batch_sorts(batch, scene.materials[batch.material].alpha) {
+                let point = |index: &u32| Vec3::from(piece.positions[(index - piece.first) as usize]);
+                triangles.extend(piece.indices.triangles());
+                centers.extend(piece.indices.triangles().map(|triangle| triangle.iter().map(point).sum::<Vec3>() / 3.0));
+                materials.resize(triangles.len(), batch.material as u32);
+            }
         }
         if triangles.is_empty() {
             return Ok(None);
         }
-        let centers = triangles.iter().map(|triangle: &[u32; 3]| triangle.iter().map(|index| Vec3::from(scene.vertices[*index as usize].position)).sum::<Vec3>() / 3.0).collect();
         let buffer = gpu.dynamic(triangles.len() * 12, D3D11_BIND_INDEX_BUFFER, 0)?;
         Ok(Some(Self { triangles, centers, materials, buffer, runs: Vec::new(), from: None }))
     }
@@ -856,14 +879,14 @@ impl Renderer {
             made(shader)
         };
         let elements = [
-            layout_element(s!("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0),
-            layout_element(s!("NORMAL"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0),
-            layout_element(s!("TANGENT"), 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0),
-            layout_element(s!("TEXCOORD"), 0, DXGI_FORMAT_R32G32_FLOAT, 0),
-            layout_element(s!("TEXCOORD"), 1, DXGI_FORMAT_R32G32_FLOAT, 0),
-            layout_element(s!("COLOR"), 0, DXGI_FORMAT_R16G16B16A16_UNORM, 0),
-            layout_element(s!("JOINTS"), 0, DXGI_FORMAT_R16G16B16A16_UINT, 1),
-            layout_element(s!("WEIGHTS"), 0, DXGI_FORMAT_R16G16B16A16_UNORM, 1),
+            layout_element(s!("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, POSITION),
+            layout_element(s!("NORMAL"), 0, DXGI_FORMAT_R32_UINT, NORMAL),
+            layout_element(s!("TANGENT"), 0, DXGI_FORMAT_R32_UINT, TANGENT),
+            layout_element(s!("TEXCOORD"), 0, DXGI_FORMAT_R32G32_FLOAT, UV),
+            layout_element(s!("TEXCOORD"), 1, DXGI_FORMAT_R32G32_FLOAT, SECOND_UV),
+            layout_element(s!("COLOR"), 0, DXGI_FORMAT_R16G16B16A16_UNORM, COLORS),
+            layout_element(s!("JOINTS"), 0, DXGI_FORMAT_R16G16B16A16_UINT, SKIN),
+            layout_element(s!("WEIGHTS"), 0, DXGI_FORMAT_R16G16B16A16_UNORM, SKIN),
         ];
         let layout = |elements: &[D3D11_INPUT_ELEMENT_DESC], code: &[u8]| -> Result<ID3D11InputLayout> {
             let mut layout = None;
@@ -893,6 +916,8 @@ impl Renderer {
         let edge = |filter, address, compare| make_sampler(&gpu, &D3D11_SAMPLER_DESC { Filter: filter, AddressU: address, AddressV: address, AddressW: address, MaxAnisotropy: 1, ComparisonFunc: compare, BorderColor: [1.0; 4], MinLOD: 0.0, MaxLOD: f32::MAX, ..Default::default() });
 
         Ok(Self {
+            blank: gpu.buffer(&[[u8::MAX; 8], [0; 8], [0; 8]].concat(), D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_IMMUTABLE)?,
+            wide: cell::Cell::new(false),
             vs_model: vertex(shader!("vs_model"))?,
             vs_model_skinned: vertex(shader!("vs_model_skinned"))?,
             vs_shadow: vertex(shader!("vs_shadow"))?,
@@ -1013,11 +1038,11 @@ impl Renderer {
     fn bind_model(&self, model: &Model, shadow_pass: bool) {
         let context = &self.gpu.context;
         unsafe {
-            let buffers = [Some(model.vertices.clone()), model.skin.clone()];
-            let strides = [size_of::<Vertex>() as u32, size_of::<SkinVertex>() as u32];
-            let offsets = [0u32; 2];
-            context.IASetVertexBuffers(0, 2, Some(buffers.as_ptr()), Some(strides.as_ptr()), Some(offsets.as_ptr()));
-            context.IASetIndexBuffer(&model.indices, DXGI_FORMAT_R32_UINT, 0);
+            let buffers = model.streams.each_ref().map(|buffer| Some(buffer.as_ref().unwrap_or(&self.blank).clone()));
+            let strides: [u32; STREAMS] = std::array::from_fn(|stream| if model.streams[stream].is_some() { STRIDES[stream] as u32 } else { 0 });
+            let offsets: [u32; STREAMS] = std::array::from_fn(|stream| if model.streams[stream].is_some() || stream == COLORS { 0 } else { 8 });
+            context.IASetVertexBuffers(0, STREAMS as u32, Some(buffers.as_ptr()), Some(strides.as_ptr()), Some(offsets.as_ptr()));
+            self.bind_indices(model, false);
             let constants = [Some(self.frame.clone()), Some(self.object.clone()), None, Some(self.shadow.clone())];
             context.VSSetConstantBuffers(0, Some(&constants));
             context.PSSetConstantBuffers(0, Some(&constants));
@@ -1029,6 +1054,20 @@ impl Renderer {
                 context.PSSetShaderResources(11, Some(&[Some(model.ground.band_views[0].clone()), Some(model.ground.band_views[1].clone())]));
                 context.PSSetSamplers(5, Some(&[Some(self.smooth.clone())]));
             }
+        }
+    }
+
+    fn bind_indices(&self, model: &Model, wide: bool) {
+        self.wide.set(wide);
+        unsafe { self.gpu.context.IASetIndexBuffer(&model.indices, if wide { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_R16_UINT }, 0) };
+    }
+
+    fn draw_spans(&self, model: &Model, spans: &[Span]) {
+        for span in spans {
+            if span.wide != self.wide.get() {
+                self.bind_indices(model, span.wide);
+            }
+            unsafe { self.gpu.context.DrawIndexed(span.count, span.first, span.base as i32) };
         }
     }
 
@@ -1127,14 +1166,11 @@ impl Renderer {
     fn cast(&self, model: &Model, casters: &[&Batch]) -> Result<()> {
         let context = &self.gpu.context;
         let mut motion = None;
-        let mut solid: Option<(u32, u32)> = None;
-        let flush = |solid: &mut Option<(u32, u32)>| {
-            if let Some((first, count)) = solid.take() {
-                unsafe {
-                    context.PSSetShader(None, None);
-                    context.DrawIndexed(count, first, 0);
-                }
-            }
+        let mut solid: Vec<Span> = Vec::new();
+        let flush = |solid: &mut Vec<Span>| {
+            unsafe { context.PSSetShader(None, None) };
+            self.draw_spans(model, solid);
+            solid.clear();
         };
         for batch in casters {
             if motion != Some(batch.motion) {
@@ -1144,21 +1180,13 @@ impl Renderer {
             }
             let surface = &model.surfaces[batch.material];
             if surface.alpha == Alpha::Opaque {
-                match &mut solid {
-                    Some((first, count)) if *first + *count == batch.first_index => *count += batch.index_count,
-                    _ => {
-                        flush(&mut solid);
-                        solid = Some((batch.first_index, batch.index_count));
-                    }
-                }
+                batch.spans.iter().for_each(|span| span.add_to(&mut solid));
                 continue;
             }
             flush(&mut solid);
             self.bind_surface(surface);
-            unsafe {
-                context.PSSetShader(&self.ps_shadow, None);
-                context.DrawIndexed(batch.index_count, batch.first_index, 0);
-            }
+            unsafe { context.PSSetShader(&self.ps_shadow, None) };
+            self.draw_spans(model, &batch.spans);
         }
         flush(&mut solid);
         Ok(())
@@ -1359,8 +1387,8 @@ impl Renderer {
                         (false, Alpha::Opaque) => context.PSSetShader(None, None),
                     }
                     context.RSSetState(self.cull_for(surface, model, batch));
-                    context.DrawIndexed(batch.index_count, batch.first_index, 0);
                 }
+                self.draw_spans(model, &batch.spans);
             }
         }
         Ok(())
@@ -1387,7 +1415,7 @@ impl Renderer {
                     context.DrawIndexed(*count, *first, 0);
                 }
             }
-            unsafe { context.IASetIndexBuffer(&model.indices, DXGI_FORMAT_R32_UINT, 0) };
+            self.bind_indices(model, false);
         }
         let mut rest: Vec<&Batch> = model.batches.iter().filter(|batch| model.surfaces[batch.material].alpha == Alpha::Blend && !batch_sorts(batch, Alpha::Blend)).collect();
         let away = |batch: &Batch| model.center_of(batch).distance_squared(view.eye);
@@ -1399,10 +1427,8 @@ impl Renderer {
             }
             self.bind_motion(model, batch.motion, batch.topology, part(surface), batch.grounded, false)?;
             self.bind_surface(surface);
-            unsafe {
-                context.RSSetState(self.cull_for(surface, model, batch));
-                context.DrawIndexed(batch.index_count, batch.first_index, 0);
-            }
+            unsafe { context.RSSetState(self.cull_for(surface, model, batch)) };
+            self.draw_spans(model, &batch.spans);
         }
         Ok(())
     }
@@ -1421,7 +1447,7 @@ impl Renderer {
                 continue;
             }
             self.bind_motion(model, batch.motion, batch.topology, Part::Whole, batch.grounded, false)?;
-            unsafe { context.DrawIndexed(batch.index_count, batch.first_index, 0) };
+            self.draw_spans(model, &batch.spans);
         }
         unsafe { context.GSSetShader(None, None) };
         Ok(())
@@ -1502,8 +1528,8 @@ impl Renderer {
                     context.PSSetShader(None, None);
                 }
                 context.RSSetState(self.cull_for(surface, model, batch));
-                context.DrawIndexed(batch.index_count, batch.first_index, 0);
             }
+            self.draw_spans(model, &batch.spans);
         }
         unsafe { context.OMSetRenderTargets(None, None) };
         let bytes = self.gpu.read(&depth)?;

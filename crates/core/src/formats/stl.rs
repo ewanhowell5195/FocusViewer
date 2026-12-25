@@ -11,8 +11,8 @@ fn count(bytes: &[u8]) -> Option<usize> {
     Some(u32::from_le_bytes(bytes.get(80..84)?.try_into().ok()?) as usize)
 }
 
-pub fn is_binary(bytes: &[u8]) -> bool {
-    count(bytes).is_some_and(|count| count > 0 && count.checked_mul(FACET).and_then(|size| size.checked_add(HEADER)) == Some(bytes.len()))
+pub fn is_binary(head: &[u8], length: usize) -> bool {
+    count(head).is_some_and(|count| count > 0 && count.checked_mul(FACET).and_then(|size| size.checked_add(HEADER)) == Some(length))
 }
 
 struct Facets {
@@ -52,7 +52,7 @@ fn ascii(bytes: &[u8]) -> Facets {
 }
 
 pub fn read(bytes: &[u8]) -> Result<File> {
-    let text = bytes.trim_ascii_start().starts_with(b"solid") && !is_binary(bytes);
+    let text = bytes.trim_ascii_start().starts_with(b"solid") && !is_binary(bytes, bytes.len());
     let facets = if text { ascii(bytes) } else { binary(bytes)? };
     ensure!(!facets.points.is_empty(), "the model has nothing in it to show");
     let welded = weld_points(&facets.points);

@@ -116,8 +116,8 @@ SamplerState smoothSampler : register(s5);
 
 struct VertexIn {
   float3 position : POSITION;
-  float3 normal : NORMAL;
-  float4 tangent : TANGENT;
+  uint normal : NORMAL;
+  uint tangent : TANGENT;
   float2 uv0 : TEXCOORD0;
   float2 uv1 : TEXCOORD1;
   float4 color : COLOR;
@@ -156,14 +156,26 @@ float3x3 cofactor(float3x3 m) {
   return determinant(m) < 0 ? -c : c;
 }
 
+// packed by geometry.rs
+float4 unpackDirection(uint packed) {
+  uint kind = packed >> 30;
+  if (kind == 0) return 0;
+  float2 at = float2(packed & 0x7fff, packed >> 15 & 0x7fff) / 16383.0 - 1;
+  float deep = 1 - abs(at.x) - abs(at.y);
+  float fold = max(-deep, 0);
+  at -= at >= 0 ? fold : -fold;
+  return float4(normalize(float3(at, deep)), kind == 1 ? 1 : kind == 2 ? -1 : 2);
+}
+
 Surface place(VertexIn input, float4x4 matrixWorld, float3x3 matrixNormal) {
   Surface output;
   precise float4 position = mul(matrixWorld, float4(input.position, 1));
   precise float4 clip = mul(viewProjection, float4(position.xyz, 1));
   output.clip = clip;
   output.position = position.xyz;
-  output.normal = mul(matrixNormal, input.normal);
-  output.tangent = float4(mul((float3x3)matrixWorld, input.tangent.xyz), input.tangent.w);
+  output.normal = mul(matrixNormal, unpackDirection(input.normal).xyz);
+  float4 tangent = unpackDirection(input.tangent);
+  output.tangent = float4(mul((float3x3)matrixWorld, tangent.xyz), tangent.w);
   output.uv = float4(input.uv0, input.uv1);
   output.color = input.color;
   return output;

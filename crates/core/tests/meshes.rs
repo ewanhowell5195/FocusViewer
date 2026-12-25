@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Folder, colors, fail, line_count, near, near3, parse, point_count, size};
+use common::{Folder, colors, fail, line_count, near, near3, parse, png, point_count, points, size};
 use focusviewer::scene::{Alpha, Scene, Topology};
 use glam::Vec3;
 
@@ -67,9 +67,9 @@ const TETRA_FACES: [[[f32; 3]; 3]; 4] = [
 fn ascii_stl_is_z_up_with_flat_faces() {
     let scene = parse(TETRA, "tetra.stl");
     assert_eq!(scene.triangles, 4);
-    assert_eq!(scene.vertices.len(), 12);
+    assert_eq!(scene.vertices, 12);
     assert!(near3(scene.low, [0.0, 0.0, -1.0]) && near3(scene.high, [1.0, 1.0, 0.0]), "{:?} {:?}", scene.low, scene.high);
-    assert!(scene.vertices.iter().any(|vertex| near3(vertex.normal, [0.0, 1.0, 0.0])));
+    assert!(points(&scene).iter().any(|vertex| near3(vertex.normal, [0.0, 1.0, 0.0])));
     let material = &scene.materials[scene.batches[0].material];
     assert!(near(material.base[0], 0.55) && material.double_sided && material.alpha == Alpha::Opaque);
     assert!(scene.problems.is_empty());
@@ -184,17 +184,10 @@ fn ply_without_faces_is_a_point_cloud() {
 }
 
 #[test]
-fn ply_keeps_given_normals_and_face_uvs() {
+fn ply_keeps_given_normals() {
     let text = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0 0 0 -1\n1 0 0 0 0 -1\n0 1 0 0 0 -1\n3 0 1 2\n";
     let scene = parse(text, "normals.ply");
-    assert!(scene.vertices.iter().all(|vertex| near3(vertex.normal, [0.0, 0.0, -1.0])));
-    let text = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nproperty list uchar float texcoord\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2 6 0 0 1 0 0 1\n";
-    let scene = parse(text, "uvs.ply");
-    let uvs: Vec<[f32; 2]> = scene.vertices.iter().map(|vertex| vertex.uv0).collect();
-    assert!(uvs.contains(&[0.0, 1.0]) && uvs.contains(&[1.0, 1.0]) && uvs.contains(&[0.0, 0.0]), "{uvs:?}");
-    let text = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float s\nproperty float t\nend_header\n0 0 0 0.25 0.75\n1 0 0 1 1\n0 1 0 0 0\n";
-    let scene = parse(text, "vertex_uvs.ply");
-    assert!(scene.vertices.iter().any(|vertex| vertex.uv0 == [0.25, 0.25]));
+    assert!(points(&scene).iter().all(|vertex| near3(vertex.normal, [0.0, 0.0, -1.0])));
 }
 
 #[test]
@@ -278,10 +271,14 @@ fn obj_geometry() {
     let scene = parse(QUAD_OBJ, "quad.obj");
     assert_eq!(scene.triangles, 2);
     assert!(near3(scene.low, [0.0; 3]) && near3(scene.high, [1.0, 1.0, 0.0]));
-    assert!(scene.vertices.iter().all(|vertex| near3(vertex.normal, [0.0, 0.0, 1.0])));
-    let uvs: Vec<[f32; 2]> = scene.vertices.iter().map(|vertex| vertex.uv0).collect();
-    assert!(uvs.contains(&[0.0, 1.0]) && uvs.contains(&[1.0, 0.0]), "obj uvs flip v: {uvs:?}");
+    assert!(points(&scene).iter().all(|vertex| near3(vertex.normal, [0.0, 0.0, 1.0])));
     assert!(near(scene.materials[scene.batches[0].material].base[0], 0.55));
+    let folder = Folder::new("obj-uvs");
+    folder.write("paint.png", png(1, 1, &[9, 9, 9, 255]));
+    folder.write("paint.mtl", "newmtl paint\nmap_Kd paint.png\n");
+    folder.write("quad.obj", format!("mtllib paint.mtl\nusemtl paint\n{QUAD_OBJ}"));
+    let uvs: Vec<[f32; 2]> = points(&folder.open("quad.obj")).iter().map(|vertex| vertex.uv0).collect();
+    assert!(uvs.contains(&[0.0, 1.0]) && uvs.contains(&[1.0, 0.0]), "obj uvs flip v: {uvs:?}");
     let lines = parse("v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 3\nl 1 3\n", "lines.obj");
     assert_eq!(lines.triangles, 1);
     assert_eq!(line_count(&lines), 1);
@@ -292,7 +289,7 @@ fn obj_geometry() {
 const FOLD: &str = "v 0 0 0\nv 0 1 0\nv 1 0 0\nv 0 0 1\n";
 
 fn normals_at(scene: &Scene, position: [f32; 3]) -> Vec<Vec3> {
-    let mut normals: Vec<Vec3> = scene.vertices.iter().filter(|vertex| near3(vertex.position, position)).map(|vertex| Vec3::from(vertex.normal)).collect();
+    let mut normals: Vec<Vec3> = points(scene).iter().filter(|vertex| near3(vertex.position, position)).map(|vertex| Vec3::from(vertex.normal)).collect();
     normals.dedup_by(|a, b| a.distance(*b) < 1e-3);
     normals
 }
@@ -302,7 +299,7 @@ fn obj_objects_can_share_one_list_of_points() {
     let points: String = (0..300).map(|index| format!("v {index} 0 0\nv {index} 1 0\nv {index} 0 1\n")).collect();
     let objects: String = (0..300).map(|index| format!("o part{index}\nusemtl m{}\nf {} {} {}\n", index % 3, index * 3 + 1, index * 3 + 2, index * 3 + 3)).collect();
     let scene = parse(points + &objects, "shared.obj");
-    assert_eq!((scene.triangles, scene.vertices.len()), (300, 900));
+    assert_eq!((scene.triangles, scene.vertices), (300, 900));
     assert!(near3(scene.low, [0.0; 3]) && near3(scene.high, [299.0, 1.0, 1.0]));
     assert_eq!(scene.batches.iter().map(|batch| batch.material).collect::<std::collections::BTreeSet<_>>().len(), 3);
 }

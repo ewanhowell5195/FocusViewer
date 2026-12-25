@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Folder, base64, fail, line_count, near, near3, parse, point_count};
+use common::{Folder, base64, corners, fail, line_count, near, near3, parse, point_count, points};
 use focusviewer::scene::{Alpha, BASE, EMISSIVE, Motion, NORMAL, Scene, Wrap};
 use glam::{Mat4, Quat, Vec3};
 use serde_json::{Value, json};
@@ -58,6 +58,13 @@ impl Gltf {
 
     fn mesh(&mut self, primitive: Value) -> usize {
         self.push("meshes", json!({ "primitives": [primitive] }))
+    }
+
+    fn picture(&mut self) -> usize {
+        let png = common::png(1, 1, &[9, 9, 9, 255]);
+        let image = self.push("images", json!({ "uri": format!("data:image/png;base64,{}", base64(&png)) }));
+        let texture = self.push("textures", json!({ "source": image }));
+        self.push("materials", json!({ "pbrMetallicRoughness": { "baseColorTexture": { "index": texture } } }))
     }
 
     fn triangle(&mut self, material: Option<usize>) -> usize {
@@ -141,7 +148,7 @@ fn rotations_turn_geometry_and_normals() {
     let node = gltf.node(json!({ "mesh": mesh, "rotation": turn }));
     gltf.scene(&[node]);
     let scene = open(gltf);
-    assert!(scene.vertices.iter().all(|vertex| near3(vertex.normal, [1.0, 0.0, 0.0])));
+    assert!(points(&scene).iter().all(|vertex| near3(vertex.normal, [1.0, 0.0, 0.0])));
     assert!(near3(scene.low, [0.0, 0.0, -1.0]) && near3(scene.high, [0.0, 1.0, 0.0]));
 }
 
@@ -156,7 +163,8 @@ fn mirrored_nodes_flip_their_winding() {
     };
     let (plain, mirrored) = (build(1.0), build(-1.0));
     let winding = |scene: &Scene| {
-        let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(scene.vertices[scene.indices[i] as usize].position));
+        let corners = corners(scene);
+        let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(corners[i].position));
         (b - a).cross(c - a).z
     };
     assert!(winding(&plain) > 0.0);
@@ -223,13 +231,14 @@ fn accessors_handle_indices_strides_sparse_and_normalized_values() {
     let sparse_indices = gltf.view(&1u16.to_le_bytes(), None);
     let sparse_values = gltf.view(&[0.0f32, 0.0, 7.0].iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>(), None);
     let shift = gltf.push("accessors", json!({ "componentType": 5126, "count": 4, "type": "VEC3", "sparse": { "count": 1, "indices": { "bufferView": sparse_indices, "componentType": 5123 }, "values": { "bufferView": sparse_values } } }));
-    let mesh = gltf.mesh(json!({ "attributes": { "POSITION": position, "TEXCOORD_0": uv }, "indices": indices, "targets": [{ "POSITION": shift }] }));
+    let material = gltf.picture();
+    let mesh = gltf.mesh(json!({ "attributes": { "POSITION": position, "TEXCOORD_0": uv }, "indices": indices, "material": material, "targets": [{ "POSITION": shift }] }));
     let node = gltf.node(json!({ "mesh": mesh, "weights": [1.0] }));
     gltf.scene(&[node]);
     let scene = open(gltf);
     assert_eq!(scene.triangles, 2);
     assert!(near3(scene.high, [1.0, 1.0, 7.0]), "the sparse morph target is applied at rest: {:?}", scene.high);
-    let uvs: Vec<[f32; 2]> = scene.vertices.iter().map(|vertex| vertex.uv0).collect();
+    let uvs: Vec<[f32; 2]> = points(&scene).iter().map(|vertex| vertex.uv0).collect();
     assert!(uvs.contains(&[1.0, 1.0]) && uvs.contains(&[0.0, 0.0]));
 }
 
@@ -615,9 +624,10 @@ fn skins_follow_their_joints() {
     let scene = open(gltf);
     assert_eq!(scene.batches.len(), 1);
     assert_eq!(scene.batches[0].motion, Motion::Skin(0));
-    assert_eq!(scene.skin.len(), scene.vertices.len());
-    assert!(scene.skin.iter().any(|skin| skin.joints[0] == 1 && skin.weights[0] == u16::MAX), "weights are normalised");
-    assert!(scene.skin.iter().any(|skin| skin.weights[0] == 32768 && skin.weights[1] == 32768));
+    let skin = &scene.pieces[0].skin;
+    assert_eq!(skin.len(), scene.vertices);
+    assert!(skin.iter().any(|skin| skin.joints[0] == 1 && skin.weights[0] == u16::MAX), "weights are normalised");
+    assert!(skin.iter().any(|skin| skin.weights[0] == 32768 && skin.weights[1] == 32768));
     let pose = scene.rig.pose(Some((0, 1.0)));
     let joint_matrices: Vec<Mat4> = scene.rig.skins[0].matrices(&pose.globals).collect();
     assert!(near3(joint_matrices[1].w_axis.truncate(), [0.0, 0.0, 3.0]));
@@ -641,10 +651,9 @@ fn morph_weight_animation_keeps_targets() {
     assert_eq!(scene.rig.weights[0], [0.5]);
     assert!(near(scene.high.z, 1.0), "the bounds use the rest weights");
     assert_eq!(scene.rig.pose(Some((0, 0.25))).weights[0], [0.25]);
-    let morph = &scene.morphs[0];
-    let mut out = vec![Default::default(); morph.vertex_count()];
-    morph.apply(&[1.0], &mut out);
-    assert!(out.iter().all(|vertex: &focusviewer::scene::Vertex| near(vertex.position[2], 2.0)));
+    let (positions, _) = scene.morphs[0].apply(&[1.0]);
+    assert_eq!(positions.len(), 3);
+    assert!(positions.iter().all(|position| near(position[2], 2.0)));
 }
 
 #[test]

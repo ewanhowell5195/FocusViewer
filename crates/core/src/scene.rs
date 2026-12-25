@@ -1,32 +1,15 @@
+use crate::disk::Input;
 use crate::formats;
+use crate::geometry::{Geometry, Indices, Kind, SkinVertex, Span, pack, unpack};
 use crate::gltf::{self, DracoMesh, File, GuiLight, Primitive, TextureInfo};
 use crate::image::Pixels;
 use crate::rig::{Pose, Rig};
 use anyhow::{Context, Result, bail, ensure};
-use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use rayon::prelude::*;
 use serde_json::Value;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct Vertex {
-    pub position: [f32; 3],
-    pub normal: [f32; 3],
-    pub tangent: [f32; 4],
-    pub uv0: [f32; 2],
-    pub uv1: [f32; 2],
-    pub color: [u16; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct SkinVertex {
-    pub joints: [u16; 4],
-    pub weights: [u16; 4],
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Topology {
@@ -55,19 +38,21 @@ pub struct Batch {
     pub motion: Motion,
     pub mirrored: bool,
     pub grounded: bool,
-    pub first_index: u32,
     pub index_count: u32,
+    pub spans: Vec<Span>,
     pub center: Vec3,
 }
 
 pub struct Morph {
     pub node: usize,
     pub first_vertex: usize,
-    base: Vec<Vertex>,
+    positions: Vec<[f32; 3]>,
+    normals: Vec<u32>,
     targets: Vec<MorphTarget>,
 }
 
 struct MorphTarget {
+    moved: Option<Vec<u32>>,
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
 }
@@ -89,8 +74,6 @@ pub const EMISSIVE: usize = 4;
 const SOFT_EDGE: usize = 8;
 pub const UNSURE_ALPHA: &str = "UNSURE";
 pub const SHADE: &str = "_SHADE";
-// model.hlsl tells these apart from real tangents, whose w is 1 or -1
-const SHADED: f32 = 2.0;
 const GROUND_THICKNESS: f32 = 0.005;
 const GROUND_WIDTH: f32 = 0.5;
 const GROUND_HEIGHT: f32 = 0.15;
@@ -141,9 +124,9 @@ pub struct Texture {
 }
 
 pub struct Scene {
-    pub vertices: Vec<Vertex>,
-    pub skin: Vec<SkinVertex>,
-    pub indices: Vec<u32>,
+    pub pieces: Vec<Geometry>,
+    pub vertices: usize,
+    pub index_bytes: usize,
     pub batches: Vec<Batch>,
     pub morphs: Vec<Morph>,
     pub materials: Vec<Material>,
@@ -163,46 +146,17 @@ pub struct Scene {
     pub gui: Option<GuiLight>,
 }
 
-struct Shape {
-    vertices: Vec<Vertex>,
-    skin: Option<Vec<SkinVertex>>,
-    targets: Vec<MorphTarget>,
-    draco: Option<Vec<u32>>,
+#[derive(Clone, Copy, Default)]
+struct Needs {
+    uv: bool,
+    second_uv: bool,
+    tangent: bool,
 }
 
-fn gather<T: Copy>(from: Cow<[T]>, kept: Option<&[u32]>) -> Vec<T> {
-    match kept {
-        Some(kept) if !from.is_empty() => kept.iter().map(|index| from[*index as usize]).collect(),
-        _ => from.into_owned(),
-    }
-}
-
-enum Held<'a> {
-    Shared(&'a Shape),
-    Own(Shape),
-}
-
-impl Held<'_> {
-    fn shape(&self) -> &Shape {
-        match self {
-            Held::Shared(shape) => shape,
-            Held::Own(shape) => shape,
-        }
-    }
-
-    fn take(self, kept: Option<&[u32]>) -> (Vec<Vertex>, Vec<SkinVertex>, Vec<MorphTarget>) {
-        match self {
-            Held::Shared(shape) => (
-                gather((&shape.vertices).into(), kept),
-                gather(shape.skin.as_deref().unwrap_or_default().into(), kept),
-                shape.targets.iter().map(|target| MorphTarget { positions: gather((&target.positions).into(), kept), normals: gather((&target.normals).into(), kept) }).collect(),
-            ),
-            Held::Own(shape) => (
-                gather(shape.vertices.into(), kept),
-                gather(shape.skin.unwrap_or_default().into(), kept),
-                shape.targets.into_iter().map(|target| MorphTarget { positions: gather(target.positions.into(), kept), normals: gather(target.normals.into(), kept) }).collect(),
-            ),
-        }
+impl Needs {
+    fn of(material: &Material) -> Self {
+        let textures = || material.textures.iter().flatten();
+        Self { uv: textures().any(|slot| !slot.second_uv), second_uv: textures().any(|slot| slot.second_uv), tangent: material.textures[NORMAL].is_some() }
     }
 }
 
@@ -219,21 +173,25 @@ struct Piece {
     topology: Topology,
     motion: Motion,
     mirrored: bool,
-    vertices: Vec<Vertex>,
-    skin: Vec<SkinVertex>,
-    indices: Vec<u32>,
+    geometry: Geometry,
     targets: Vec<MorphTarget>,
     node: usize,
-    posed: Vec<Vec3>,
+    posed: Vec<[f32; 3]>,
     see_through: bool,
     grounded: bool,
+}
+
+impl Piece {
+    fn posed(&self) -> &[[f32; 3]] {
+        if self.motion == Motion::Still { &self.geometry.positions } else { &self.posed }
+    }
 }
 
 type ShapeKey = (BTreeMap<String, usize>, Vec<BTreeMap<String, usize>>, Option<u64>);
 
 fn swatch_pieces(file: &File, materials: Vec<Material>, pieces: &[Piece]) -> (Vec<Material>, Vec<Piece>, Vec<String>) {
     let default = materials.len() - 1;
-    let mut used: Vec<usize> = pieces.iter().filter(|piece| !piece.indices.is_empty()).map(|piece| piece.material).collect();
+    let mut used: Vec<usize> = pieces.iter().filter(|piece| !piece.geometry.indices.is_empty()).map(|piece| piece.material).collect();
     used.sort();
     used.dedup();
     let names = used.iter().map(|&material| material_name(file, material, default)).collect();
@@ -253,19 +211,22 @@ fn material_name(file: &File, material: usize, default: usize) -> String {
 
 fn swatch(material: usize, see_through: bool) -> Piece {
     let faces = [(Vec3::Z, Vec3::X, Vec3::Y), (Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y), (Vec3::X, Vec3::NEG_Z, Vec3::Y), (Vec3::NEG_X, Vec3::Z, Vec3::Y), (Vec3::Y, Vec3::X, Vec3::NEG_Z), (Vec3::NEG_Y, Vec3::X, Vec3::Z)];
-    let mut vertices = Vec::new();
+    let mut geometry = Geometry::default();
     let mut indices = Vec::new();
     for (normal, across, up) in faces {
-        let first = vertices.len() as u32;
+        let first = geometry.positions.len() as u32;
         for (u, v) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
             let position = Vec3::Y * 0.5 + (normal + across * u + up * v) * 0.5;
-            let uv = [(u + 1.0) / 2.0, (1.0 - v) / 2.0];
-            vertices.push(Vertex { position: position.to_array(), normal: normal.to_array(), uv0: uv, uv1: uv, color: [u16::MAX; 4], ..Default::default() });
+            geometry.positions.push(position.to_array());
+            geometry.normals.push(pack(normal, Kind::Right));
+            geometry.uvs.push([(u + 1.0) / 2.0, (1.0 - v) / 2.0]);
         }
         indices.extend([0, 1, 2, 0, 2, 3].map(|corner| first + corner));
     }
-    let posed = vertices.iter().map(|vertex| Vec3::from(vertex.position)).collect();
-    Piece { material, topology: Topology::Triangles, motion: Motion::Still, mirrored: false, vertices, skin: Vec::new(), indices, targets: Vec::new(), node: 0, posed, see_through, grounded: false }
+    geometry.second_uvs = geometry.uvs.clone();
+    geometry.count = geometry.positions.len();
+    geometry.indices = Indices::new(indices, 3, geometry.count);
+    Piece { material, topology: Topology::Triangles, motion: Motion::Still, mirrored: false, geometry, targets: Vec::new(), node: 0, posed: Vec::new(), see_through, grounded: false }
 }
 
 fn quantize(value: f32) -> u16 {
@@ -277,103 +238,142 @@ fn shape_key(primitive: &Primitive) -> ShapeKey {
     (sorted(&primitive.attributes), primitive.targets.iter().map(sorted).collect(), primitive.extensions["KHR_draco_mesh_compression"]["bufferView"].as_u64())
 }
 
-fn load_shape(file: &File, primitive: &Primitive) -> Result<Shape> {
-    let draco = file.draco(primitive)?;
-    fn read<const N: usize>(file: &File, draco: &Option<DracoMesh>, primitive: &Primitive, name: &str) -> Result<Option<Vec<[f32; N]>>> {
-        if let Some(values) = draco.as_ref().and_then(|mesh| mesh.floats::<N>(name)) {
-            return Ok(Some(values));
-        }
-        primitive.attributes.get(name).map(|accessor| file.floats::<N>(*accessor)).transpose()
-    }
-    let positions = read::<3>(file, &draco, primitive, "POSITION")?.context("a mesh has no positions")?;
-    let count = positions.len();
-    let mut vertices: Vec<Vertex> = positions.into_iter().map(|position| Vertex { position, color: [u16::MAX; 4], ..Default::default() }).collect();
-    if let Some(values) = read::<3>(file, &draco, primitive, "NORMAL")? {
-        vertices.iter_mut().zip(values).for_each(|(vertex, value)| vertex.normal = value);
-    }
-    if let Some(values) = read::<4>(file, &draco, primitive, "TANGENT")? {
-        vertices.iter_mut().zip(values).for_each(|(vertex, value)| vertex.tangent = value);
-    }
-    if let Some(values) = read::<3>(file, &draco, primitive, SHADE)? {
-        for (vertex, [x, y, z]) in vertices.iter_mut().zip(values).filter(|(_, value)| *value != [0.0; 3]) {
-            vertex.tangent = [x, y, z, SHADED];
-        }
-    }
-    if let Some(values) = read::<2>(file, &draco, primitive, "TEXCOORD_0")? {
-        vertices.iter_mut().zip(values).for_each(|(vertex, value)| vertex.uv0 = value);
-    }
-    if let Some(values) = read::<2>(file, &draco, primitive, "TEXCOORD_1")? {
-        vertices.iter_mut().zip(values).for_each(|(vertex, value)| vertex.uv1 = value);
-    }
-    let colors = match draco.as_ref().and_then(|mesh| mesh.floats::<4>("COLOR_0")) {
-        Some(colors) => Some(colors),
-        None => primitive.attributes.get("COLOR_0").map(|accessor| file.colors(*accessor)).transpose()?,
-    };
-    if let Some(values) = colors {
-        vertices.iter_mut().zip(values).for_each(|(vertex, value)| vertex.color = value.map(quantize));
-    }
-    let joints = match draco.as_ref().and_then(|mesh| mesh.floats::<4>("JOINTS_0")) {
-        Some(joints) => Some(joints.into_iter().map(|row| row.map(|v| v as u32)).collect()),
-        None => primitive.attributes.get("JOINTS_0").map(|accessor| file.uints::<4>(*accessor)).transpose()?,
-    };
-    let weights = read::<4>(file, &draco, primitive, "WEIGHTS_0")?;
-    let skin = joints.zip(weights).map(|(joints, weights): (Vec<[u32; 4]>, _)| {
-        let mut skin: Vec<SkinVertex> = joints
-            .into_iter()
-            .zip(weights)
-            .map(|(joints, weights)| {
-                let total: f32 = weights.iter().sum();
-                let scale = if total > 0.0 { 1.0 / total } else { 0.0 };
-                SkinVertex { joints: joints.map(|joint| joint.min(u16::MAX as u32) as u16), weights: weights.map(|weight| quantize(weight * scale)) }
-            })
-            .collect();
-        skin.resize(count, SkinVertex::default());
-        skin
-    });
-    let targets = primitive
-        .targets
-        .iter()
-        .map(|target| {
-            let read = |name: &str| -> Result<Vec<[f32; 3]>> {
-                let mut values = target.get(name).map(|accessor| file.floats::<3>(*accessor)).transpose()?.unwrap_or_default();
-                if !values.is_empty() {
-                    values.resize(count, [0.0; 3]);
-                }
-                Ok(values)
-            };
-            Ok(MorphTarget { positions: read("POSITION")?, normals: read("NORMAL")? })
-        })
-        .collect::<Result<_>>()?;
-    Ok(Shape { vertices, skin, targets, draco: draco.map(|mesh| mesh.indices()) })
+struct Reader<'a> {
+    file: &'a File,
+    primitive: &'a Primitive,
+    draco: Option<&'a DracoMesh>,
+    slots: Option<Vec<u32>>,
+    count: usize,
 }
 
-fn blend_targets(base: &[Vertex], targets: &[MorphTarget], weights: &[f32], out: &mut [Vertex]) {
-    out.copy_from_slice(base);
-    for (target, weight) in targets.iter().zip(weights).filter(|(_, weight)| **weight != 0.0) {
-        for (vertex, delta) in out.iter_mut().zip(&target.positions) {
-            vertex.position = (Vec3::from(vertex.position) + Vec3::from(*delta) * *weight).to_array();
+impl Reader<'_> {
+    fn has(&self, name: &str) -> bool {
+        self.draco.is_some_and(|mesh| mesh.has(name)) || self.primitive.attributes.contains_key(name)
+    }
+
+    fn slot(&self, index: usize) -> Option<usize> {
+        match &self.slots {
+            Some(slots) => slots.get(index).filter(|slot| **slot != u32::MAX).map(|slot| *slot as usize),
+            None => (index < self.count).then_some(index),
         }
-        for (vertex, delta) in out.iter_mut().zip(&target.normals) {
-            vertex.normal = (Vec3::from(vertex.normal) + Vec3::from(*delta) * *weight).to_array();
+    }
+
+    fn each<const N: usize>(&self, name: &str, fill: [f32; N], mut each: impl FnMut(usize, [f32; N])) -> Result<()> {
+        let keep = |index: usize, row: [f32; N]| {
+            if let Some(slot) = self.slot(index) {
+                each(slot, row);
+            }
+        };
+        let accessor = self.primitive.attributes.get(name).copied();
+        match (self.draco.filter(|mesh| mesh.has(name)), accessor) {
+            (Some(mesh), _) => mesh.each(name, fill, keep),
+            (None, Some(accessor)) => self.file.each_float(accessor, fill, keep)?,
+            (None, None) => {}
+        }
+        accessor.into_iter().for_each(|accessor| self.file.finish(accessor));
+        Ok(())
+    }
+
+    fn read<const N: usize, T: Clone>(&self, name: &str, blank: T, mut make: impl FnMut(usize, [f32; N]) -> T) -> Result<Vec<T>> {
+        if !self.has(name) {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![blank; self.count];
+        self.each(name, [1.0; N], |slot, row| out[slot] = make(slot, row))?;
+        Ok(out)
+    }
+
+    fn skip(&self, name: &str) {
+        self.primitive.attributes.get(name).into_iter().for_each(|accessor| self.file.finish(*accessor));
+    }
+
+    fn deltas(&self, accessor: Option<&usize>) -> Result<Vec<[f32; 3]>> {
+        let Some(accessor) = accessor else { return Ok(Vec::new()) };
+        let mut out = vec![[0.0; 3]; if self.file.count(*accessor)? > 0 { self.count } else { 0 }];
+        self.file.each_float(*accessor, [0.0; 3], |index, row| {
+            if let Some(slot) = self.slot(index) {
+                out[slot] = row;
+            }
+        })?;
+        self.file.finish(*accessor);
+        Ok(out)
+    }
+
+    fn skin(&self) -> Result<Vec<SkinVertex>> {
+        let mut skin = self.read::<4, _>("WEIGHTS_0", SkinVertex::default(), |_, weights| {
+            let total: f32 = weights.iter().sum();
+            let scale = if total > 0.0 { 1.0 / total } else { 0.0 };
+            SkinVertex { joints: [0; 4], weights: weights.map(|weight| quantize(weight * scale)) }
+        })?;
+        let narrow = |joints: [u32; 4]| joints.map(|joint| joint.min(u16::MAX as u32) as u16);
+        match (self.draco.filter(|mesh| mesh.has("JOINTS_0")), self.primitive.attributes.get("JOINTS_0")) {
+            (None, Some(accessor)) => {
+                self.file.each_uint::<4>(*accessor, |index, row| {
+                    if let Some(slot) = self.slot(index) {
+                        skin[slot].joints = narrow(row);
+                    }
+                })?;
+                self.file.finish(*accessor);
+            }
+            _ => self.each::<4>("JOINTS_0", [0.0; 4], |slot, row| skin[slot].joints = narrow(row.map(|joint| joint as u32)))?,
+        }
+        Ok(skin)
+    }
+}
+
+impl MorphTarget {
+    fn new(positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>) -> Self {
+        let count = positions.len().max(normals.len());
+        let still = |list: &[[f32; 3]], at: usize| list.get(at).is_none_or(|delta| *delta == [0.0; 3]);
+        let moved: Vec<u32> = (0..count).filter(|at| !still(&positions, *at) || !still(&normals, *at)).map(|at| at as u32).collect();
+        let row = [&positions, &normals].iter().filter(|list| !list.is_empty()).count() * 12;
+        if moved.len() * (row + 4) >= count * row {
+            return Self { moved: None, positions, normals };
+        }
+        let pick = |list: Vec<[f32; 3]>| if list.is_empty() { list } else { moved.iter().map(|at| list[*at as usize]).collect() };
+        Self { positions: pick(positions), normals: pick(normals), moved: Some(moved) }
+    }
+
+    fn add(&self, deltas: &[[f32; 3]], weight: f32, mut to: impl FnMut(usize, Vec3)) {
+        match &self.moved {
+            Some(moved) => moved.iter().zip(deltas).for_each(|(at, delta)| to(*at as usize, Vec3::from(*delta) * weight)),
+            None => deltas.iter().enumerate().for_each(|(at, delta)| to(at, Vec3::from(*delta) * weight)),
         }
     }
 }
 
 impl Morph {
     pub fn vertex_count(&self) -> usize {
-        self.base.len()
+        self.positions.len()
     }
 
-    pub fn apply(&self, weights: &[f32], out: &mut [Vertex]) {
-        blend_targets(&self.base, &self.targets, weights, out);
+    pub fn has_normals(&self) -> bool {
+        !self.normals.is_empty()
+    }
+
+    pub fn apply(&self, weights: &[f32]) -> (Vec<[f32; 3]>, Vec<u32>) {
+        let mut positions = self.positions.clone();
+        let active = || self.targets.iter().zip(weights).filter(|(_, weight)| **weight != 0.0);
+        for (target, weight) in active() {
+            target.add(&target.positions, *weight, |at, delta| positions[at] = (Vec3::from(positions[at]) + delta).to_array());
+        }
+        if active().all(|(target, _)| target.normals.is_empty()) {
+            return (positions, self.normals.clone());
+        }
+        let mut normals: Vec<Vec3> = self.normals.iter().map(|normal| unpack(*normal).0).collect();
+        for (target, weight) in active() {
+            target.add(&target.normals, *weight, |at, delta| normals[at] += delta);
+        }
+        (positions, normals.into_iter().map(|normal| pack(normal, Kind::Right)).collect())
     }
 }
 
-fn transform(vertex: &mut Vertex, matrix: &Mat4, normals: &Mat3) {
-    vertex.position = matrix.transform_point3(Vec3::from(vertex.position)).to_array();
-    vertex.normal = (*normals * Vec3::from(vertex.normal)).normalize_or_zero().to_array();
-    let tangent = Vec4::from(vertex.tangent);
-    vertex.tangent = matrix.transform_vector3(tangent.truncate()).normalize_or_zero().extend(tangent.w).to_array();
+fn hand(w: f32) -> Kind {
+    match w {
+        w if w > 0.0 => Kind::Right,
+        w if w < 0.0 => Kind::Left,
+        _ => Kind::None,
+    }
 }
 
 fn cofactor(matrix: &Mat4) -> Mat3 {
@@ -410,16 +410,24 @@ fn to_list(mode: u32, source: Vec<u32>) -> Result<(Topology, Vec<u32>)> {
     })
 }
 
-fn build_piece(file: &File, instance: &Instance, held: Held, rig: &Rig, rest: &Pose, moving: &[bool], default_material: usize) -> Result<Piece> {
+fn build_piece(file: &File, instance: &Instance, draco: Option<&DracoMesh>, rig: &Rig, rest: &Pose, moving: &[bool], needs: &[Needs]) -> Result<Piece> {
     let primitive = instance.primitive;
-    let shape = held.shape();
-    let count = shape.vertices.len();
-    let source = match (&shape.draco, primitive.indices) {
-        (Some(indices), _) => indices.clone(),
-        (None, Some(accessor)) => file.uints::<1>(accessor)?.into_iter().map(|[index]| index).collect(),
+    let count = match (draco.filter(|mesh| mesh.has("POSITION")), primitive.attributes.get("POSITION")) {
+        (Some(mesh), _) => mesh.points(),
+        (None, Some(accessor)) => file.count(*accessor)?,
+        (None, None) => bail!("a mesh has no positions"),
+    };
+    let source = match (draco, primitive.indices) {
+        (Some(mesh), _) => mesh.indices(),
+        (None, Some(accessor)) => {
+            let mut indices = vec![0; file.count(accessor)?];
+            file.each_uint::<1>(accessor, |at, [index]| indices[at] = index)?;
+            file.finish(accessor);
+            indices
+        }
         (None, None) => (0..count as u32).collect(),
     };
-    let mode = if shape.draco.is_some() { 4 } else { primitive.mode };
+    let mode = if draco.is_some() { 4 } else { primitive.mode };
     let (topology, mut indices) = to_list(mode, source)?;
     let group = match topology {
         Topology::Triangles => 3,
@@ -429,25 +437,31 @@ fn build_piece(file: &File, instance: &Instance, held: Held, rig: &Rig, rest: &P
     indices.truncate(indices.len() / group * group);
     ensure!(indices.iter().all(|index| (*index as usize) < count), "a mesh uses vertices that do not exist");
 
-    let kept: Option<Vec<u32>> = (indices.len() < count).then(|| {
+    let mut reader = Reader { file, primitive, draco, slots: None, count };
+    if indices.len() < count {
         let mut slots = vec![u32::MAX; count];
-        let mut kept = Vec::new();
+        let mut kept = 0;
         for index in indices.iter_mut() {
             let slot = &mut slots[*index as usize];
             if *slot == u32::MAX {
-                *slot = kept.len() as u32;
-                kept.push(*index);
+                *slot = kept;
+                kept += 1;
             }
             *index = *slot;
         }
-        kept
-    });
-    let skin_index = instance.skin.filter(|_| shape.skin.is_some());
-    let (mut vertices, mut skin, mut targets) = held.take(kept.as_deref());
-    if skin_index.is_none() {
-        skin = Vec::new();
+        (reader.slots, reader.count) = (Some(slots), kept as usize);
+    }
+    let count = reader.count;
+    let material = primitive.material.unwrap_or(needs.len() - 1);
+    let needs = needs[material];
+    let skin_index = instance.skin.filter(|_| reader.has("JOINTS_0") && reader.has("WEIGHTS_0"));
+    let skinned = skin_index.is_some();
+    for (name, _) in [("TANGENT", needs.tangent), ("TEXCOORD_0", needs.uv), ("TEXCOORD_1", needs.second_uv), ("JOINTS_0", skinned), ("WEIGHTS_0", skinned)].iter().filter(|(_, needed)| !needed) {
+        reader.skip(name);
     }
 
+    let targets = primitive.targets.iter().map(|target| Ok((reader.deltas(target.get("POSITION"))?, reader.deltas(target.get("NORMAL"))?))).collect::<Result<Vec<_>>>()?;
+    let skin = if skinned { reader.skin()? } else { Vec::new() };
     let morphing = !targets.is_empty() && rig.morphing(instance.node);
     let moves = match skin_index {
         Some(index) => rig.skins[index].joints.iter().any(|joint| moving[*joint]),
@@ -458,54 +472,71 @@ fn build_piece(file: &File, instance: &Instance, held: Held, rig: &Rig, rest: &P
         None if moves || morphing => Motion::Node(instance.node),
         _ => Motion::Still,
     };
-    let mut base = Vec::new();
-    if !targets.is_empty() {
-        base = vertices.clone();
-        blend_targets(&base, &targets, &rest.weights[instance.node], &mut vertices);
-    }
     let still = motion == Motion::Still;
-    let pose = |vertex: &mut Vertex, matrix: &Mat4, normals: &Mat3| {
-        let posed = matrix.transform_point3(Vec3::from(vertex.position));
+
+    let weights = &rest.weights[instance.node];
+    let blend = |value: [f32; 3], at: usize, normal: bool| {
+        targets.iter().zip(weights).filter(|(_, weight)| **weight != 0.0).fold(Vec3::from(value), |value, ((positions, normals), weight)| {
+            let deltas = if normal { normals } else { positions };
+            deltas.get(at).map_or(value, |delta| value + Vec3::from(*delta) * *weight)
+        })
+    };
+    let joints: Vec<Mat4> = skin_index.map_or(Vec::new(), |index| rig.skins[index].matrices(&rest.globals).collect());
+    let whole = rest.globals[instance.node] * instance.offset;
+    let posing = |at: usize| skin.get(at).map_or(whole, |skin| skin_matrix(skin, &joints));
+    let baking = |at: usize| if still { posing(at) } else { instance.offset };
+    let steady = cofactor(&baking(0));
+    let turning = |at: usize| if still && !skin.is_empty() { cofactor(&posing(at)) } else { steady };
+
+    let mut posed = vec![[0.0; 3]; if still { 0 } else { count }];
+    let positions = reader.read::<3, _>("POSITION", [0.0; 3], |at, row| {
+        let blended = blend(row, at, false);
         if still {
-            transform(vertex, matrix, normals);
+            return posing(at).transform_point3(blended).to_array();
         }
-        posed
-    };
-    let mut mirrored = false;
-    let posed: Vec<Vec3> = match skin_index {
-        Some(index) => {
-            let joints: Vec<Mat4> = rig.skins[index].matrices(&rest.globals).collect();
-            let matrices = skin.iter().map(|skin| skin_matrix(skin, &joints));
-            vertices.iter_mut().zip(matrices).map(|(vertex, matrix)| pose(vertex, &matrix, &cofactor(&matrix))).collect()
+        posed[at] = posing(at).transform_point3(blended).to_array();
+        instance.offset.transform_point3(if morphing { row.into() } else { blended }).to_array()
+    })?;
+    let mut normals = reader.read::<3, _>("NORMAL", 0, |at, row| pack(turning(at) * if morphing { row.into() } else { blend(row, at, true) }, Kind::Right))?;
+    let mut tangents = Vec::new();
+    if needs.tangent {
+        tangents = reader.read::<4, _>("TANGENT", 0, |at, [x, y, z, w]| pack(baking(at).transform_vector3(Vec3::new(x, y, z)), hand(w)))?;
+    }
+    if reader.has(SHADE) {
+        tangents.resize(count, 0);
+        reader.each::<3>(SHADE, [0.0; 3], |at, row| {
+            if row != [0.0; 3] {
+                tangents[at] = pack(baking(at).transform_vector3(row.into()), Kind::Shade);
+            }
+        })?;
+    }
+    let uvs = if needs.uv { reader.read::<2, _>("TEXCOORD_0", [0.0; 2], |_, uv| uv)? } else { Vec::new() };
+    let second_uvs = if needs.second_uv { reader.read::<2, _>("TEXCOORD_1", [0.0; 2], |_, uv| uv)? } else { Vec::new() };
+    let mut colors = reader.read::<4, _>("COLOR_0", [u16::MAX; 4], |_, color| color.map(quantize))?;
+    let see_through = colors.iter().any(|color| color[3] < 65000);
+    if colors.iter().all(|color| *color == [u16::MAX; 4]) {
+        colors = Vec::new();
+    }
+
+    let turned = skin_index.is_none() && whole.determinant() < 0.0;
+    if turned && still && topology == Topology::Triangles {
+        indices.as_chunks_mut::<3>().0.iter_mut().for_each(|triangle| triangle.swap(1, 2));
+    }
+    let mut kept = Vec::new();
+    if morphing {
+        if normals.is_empty() && targets.iter().any(|(_, normals)| !normals.is_empty()) {
+            normals = vec![0; count];
         }
-        None => {
-            let matrix = rest.globals[instance.node] * instance.offset;
-            let normals = cofactor(&matrix);
-            mirrored = matrix.determinant() < 0.0;
-            vertices.iter_mut().map(|vertex| pose(vertex, &matrix, &normals)).collect()
-        }
-    };
-    if still {
-        skin = Vec::new();
-        targets = Vec::new();
-        if mirrored && topology == Topology::Triangles {
-            indices.as_chunks_mut::<3>().0.iter_mut().for_each(|triangle| triangle.swap(1, 2));
-        }
-        mirrored = false;
-    } else {
-        if morphing {
-            vertices = base;
-        } else {
-            targets = Vec::new();
-        }
-        if instance.offset != Mat4::IDENTITY {
-            let normals = cofactor(&instance.offset);
-            vertices.iter_mut().for_each(|vertex| transform(vertex, &instance.offset, &normals));
-            targets.iter_mut().flat_map(|target| &mut target.positions).for_each(|delta| *delta = instance.offset.transform_vector3(Vec3::from(*delta)).to_array());
+        for (mut positions, normals) in targets {
+            if instance.offset != Mat4::IDENTITY {
+                positions.iter_mut().for_each(|delta| *delta = instance.offset.transform_vector3(Vec3::from(*delta)).to_array());
+            }
+            kept.push(MorphTarget::new(positions, normals));
         }
     }
-    let see_through = vertices.iter().any(|vertex| vertex.color[3] < 65000);
-    Ok(Piece { material: primitive.material.unwrap_or(default_material), topology, motion, mirrored, vertices, skin, indices, targets, node: instance.node, posed, see_through, grounded: false })
+    let skin = if still { Vec::new() } else { skin };
+    let geometry = Geometry { count, positions, normals, tangents, uvs, second_uvs, colors, skin, indices: Indices::new(indices, group, count), ..Default::default() };
+    Ok(Piece { material, topology, motion, mirrored: turned && !still, geometry, targets: kept, node: instance.node, posed, see_through, grounded: false })
 }
 
 fn instance_offsets(file: &File, extensions: &Value) -> Result<Option<Vec<Mat4>>> {
@@ -744,17 +775,17 @@ fn sphere_directions(count: usize) -> Vec<Vec3> {
 
 fn outline(pieces: &[Piece]) -> Vec<Vec3> {
     let directions = sphere_directions(256);
-    let chunks: Vec<&[Vec3]> = pieces.iter().flat_map(|piece| piece.posed.chunks(16384)).collect();
+    let chunks: Vec<&[[f32; 3]]> = pieces.iter().flat_map(|piece| piece.posed().chunks(16384)).collect();
     let empty = || vec![(f32::NEG_INFINITY, Vec3::ZERO); directions.len()];
     let best = chunks
         .par_iter()
         .map(|chunk| {
             let mut best = empty();
-            for point in chunk.iter().filter(|point| point.is_finite()) {
+            for point in chunk.iter().map(|point| Vec3::from(*point)).filter(|point| point.is_finite()) {
                 for (slot, direction) in best.iter_mut().zip(&directions) {
-                    let reach = direction.dot(*point);
+                    let reach = direction.dot(point);
                     if reach > slot.0 {
-                        *slot = (reach, *point);
+                        *slot = (reach, point);
                     }
                 }
             }
@@ -765,7 +796,7 @@ fn outline(pieces: &[Piece]) -> Vec<Vec3> {
 }
 
 fn mass(pieces: &[Piece], low: Vec3, high: Vec3) -> (Vec3, Vec3) {
-    let standing: Vec<&Piece> = pieces.iter().filter(|piece| !piece.grounded && !piece.indices.is_empty()).collect();
+    let standing: Vec<&Piece> = pieces.iter().filter(|piece| !piece.grounded && !piece.geometry.indices.is_empty()).collect();
     let chosen: Vec<&Piece> = if standing.is_empty() { pieces.iter().collect() } else { standing };
     let by_area = chosen.iter().any(|piece| piece.topology == Topology::Triangles);
     let size = (high - low).max(Vec3::splat(f32::MIN_POSITIVE));
@@ -783,13 +814,14 @@ fn mass(pieces: &[Piece], low: Vec3, high: Vec3) -> (Vec3, Vec3) {
         .par_iter()
         .map(|piece| {
             if !by_area {
-                return piece.posed.iter().fold(empty(), |bins, point| add(bins, *point, 1.0));
+                return piece.posed().iter().fold(empty(), |bins, point| add(bins, Vec3::from(*point), 1.0));
             }
             if piece.topology != Topology::Triangles {
                 return empty();
             }
-            piece.indices.as_chunks::<3>().0.iter().fold(empty(), |bins, triangle| {
-                let [a, b, c] = triangle.map(|index| piece.posed[index as usize]);
+            let points = piece.posed();
+            piece.geometry.indices.triangles().fold(empty(), |bins, triangle| {
+                let [a, b, c] = triangle.map(|index| Vec3::from(points[index as usize]));
                 let weight = (b - a).cross(c - a).length() as f64 / 6.0;
                 [a, b, c].into_iter().fold(bins, |bins, point| add(bins, point, weight))
             })
@@ -820,41 +852,41 @@ fn mass(pieces: &[Piece], low: Vec3, high: Vec3) -> (Vec3, Vec3) {
 }
 
 fn bounds(pieces: &[Piece]) -> (Vec3, Vec3) {
-    pieces.par_iter().flat_map_iter(|piece| piece.posed.iter().filter(|point| point.is_finite())).fold(|| (Vec3::MAX, Vec3::MIN), |(low, high), point| (low.min(*point), high.max(*point))).reduce(|| (Vec3::MAX, Vec3::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)))
+    pieces.par_iter().flat_map_iter(|piece| piece.posed().iter().map(|point| Vec3::from(*point)).filter(|point| point.is_finite())).fold(|| (Vec3::MAX, Vec3::MIN), |(low, high), point| (low.min(point), high.max(point))).reduce(|| (Vec3::MAX, Vec3::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).with_context(|| format!("{} could not be read", path.display()))
+fn open_file(path: &Path) -> Result<Input> {
+    Input::open(path).with_context(|| format!("{} could not be read", path.display()))
 }
 
 impl Scene {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::parse(read_file(path)?, Some(path))
+        Self::load(open_file(path)?, Some(path), false, false)
     }
 
     pub fn parse(bytes: Vec<u8>, path: Option<&Path>) -> Result<Self> {
-        Self::load(bytes, path, false, false)
+        Self::load(Input::Memory(bytes), path, false, false)
     }
 
     pub fn open_swatches(path: &Path) -> Result<Self> {
-        Self::parse_swatches(read_file(path)?, Some(path))
+        Self::load(open_file(path)?, Some(path), false, true)
     }
 
     pub fn parse_swatches(bytes: Vec<u8>, path: Option<&Path>) -> Result<Self> {
-        Self::load(bytes, path, false, true)
+        Self::load(Input::Memory(bytes), path, false, true)
     }
 
     pub fn open_thumbnail(path: &Path) -> Result<Self> {
-        Self::parse_thumbnail(read_file(path)?, Some(path))
+        Self::load(open_file(path)?, Some(path), true, false)
     }
 
     pub fn parse_thumbnail(bytes: Vec<u8>, path: Option<&Path>) -> Result<Self> {
-        Self::load(bytes, path, true, false)
+        Self::load(Input::Memory(bytes), path, true, false)
     }
 
-    fn load(bytes: Vec<u8>, path: Option<&Path>, thumbnail: bool, swatches: bool) -> Result<Self> {
+    pub fn load(input: Input, path: Option<&Path>, thumbnail: bool, swatches: bool) -> Result<Self> {
         crate::disk::take();
-        let mut file = formats::read(bytes, path)?;
+        let mut file = formats::read(input, path)?;
         let gui = file.gui.filter(|_| thumbnail).map(|(scene, light)| {
             file.document.scene = Some(scene);
             light
@@ -869,7 +901,8 @@ impl Scene {
         materials.push(load_material(&gltf::Material::default(), &mut textures)?);
         let textures = textures.list;
 
-        let (pieces, images) = rayon::join(|| Self::load_pieces(&file, &rig, materials.len() - 1), || Self::load_images(&file, &textures));
+        let needs: Vec<Needs> = materials.iter().map(Needs::of).collect();
+        let (pieces, images) = rayon::join(|| Self::load_pieces(&file, &rig, &needs), || Self::load_images(&file, &textures));
         let mut pieces = pieces?;
         file.release();
         let images: Vec<Option<Pixels>> = images
@@ -887,7 +920,7 @@ impl Scene {
         for slot in materials.iter_mut().flat_map(|material| &mut material.textures) {
             *slot = slot.filter(|slot| images[textures[slot.texture].image].is_some());
         }
-        ensure!(pieces.iter().any(|piece| !piece.indices.is_empty()), "the model has nothing in it to show");
+        ensure!(pieces.iter().any(|piece| !piece.geometry.indices.is_empty()), "the model has nothing in it to show");
         let mut names: Vec<String> = (0..materials.len()).map(|material| material_name(&file, material, materials.len() - 1)).collect();
         if swatches && file.swatches.is_empty() {
             (materials, pieces, file.swatches) = swatch_pieces(&file, materials, &pieces);
@@ -913,34 +946,32 @@ impl Scene {
                 floor = Some(floor.map_or(under.y, |floor: f32| floor.min(under.y)));
             }
         }
-        let mut scene = Scene { vertices: Vec::new(), skin: Vec::new(), indices: Vec::new(), batches: Vec::new(), morphs: Vec::new(), materials, names, textures, images, rig, outline: outline(&pieces), low, high, mass: mass(&pieces, low, high), floor: floor.unwrap_or(low.y), triangles: 0, problems, swatches: std::mem::take(&mut file.swatches), files, gui };
+        let mut scene = Scene { pieces: Vec::new(), vertices: 0, index_bytes: 0, batches: Vec::new(), morphs: Vec::new(), materials, names, textures, images, rig, outline: outline(&pieces), low, high, mass: mass(&pieces, low, high), floor: floor.unwrap_or(low.y), triangles: 0, problems, swatches: std::mem::take(&mut file.swatches), files, gui };
         settle_alpha(&mut scene, &see_through);
-        pieces.retain(|piece| !piece.indices.is_empty());
+        pieces.retain(|piece| !piece.geometry.indices.is_empty());
         pieces.sort_by_key(|piece| (scene.materials[piece.material].alpha, piece.motion, piece.mirrored, piece.material, piece.topology, piece.grounded));
         scene.join(pieces)?;
         Ok(scene)
     }
 
     pub fn unload(&mut self) {
-        self.vertices = Vec::new();
-        self.skin = Vec::new();
-        self.indices = Vec::new();
+        self.pieces = Vec::new();
         self.images = Vec::new();
     }
 
-    fn load_pieces(file: &File, rig: &Rig, default_material: usize) -> Result<Vec<Piece>> {
+    fn load_pieces(file: &File, rig: &Rig, needs: &[Needs]) -> Result<Vec<Piece>> {
         let (instances, sources) = collect_instances(file)?;
         let rest = rig.pose(None);
         let moving = rig.moving();
         let mut users = vec![Vec::new(); sources.len()];
-        instances.iter().enumerate().for_each(|(at, instance)| users[instance.shape].push(at));
+        for (at, instance) in instances.iter().enumerate() {
+            users[instance.shape].push(at);
+            let primitive = instance.primitive;
+            primitive.attributes.values().chain(primitive.targets.iter().flat_map(HashMap::values)).chain(&primitive.indices).for_each(|accessor| file.expect(*accessor));
+        }
         let pieces = sources.par_iter().zip(users).map(|(primitive, users)| {
-            let build = |at: usize, held: Held| Ok((at, build_piece(file, &instances[at], held, rig, &rest, &moving, default_material)?));
-            let shape = load_shape(file, primitive)?;
-            let Some((last, others)) = users.split_last() else { return Ok(Vec::new()) };
-            let mut pieces = others.par_iter().map(|at| build(*at, Held::Shared(&shape))).collect::<Result<Vec<_>>>()?;
-            pieces.push(build(*last, Held::Own(shape))?);
-            Ok(pieces)
+            let draco = file.draco(primitive)?;
+            users.into_par_iter().map(|at| Ok((at, build_piece(file, &instances[at], draco.as_ref(), rig, &rest, &moving, needs)?))).collect::<Result<Vec<_>>>()
         });
         let mut pieces = pieces.collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
         pieces.sort_by_key(|(at, _)| *at);
@@ -954,37 +985,35 @@ impl Scene {
     }
 
     fn join(&mut self, pieces: Vec<Piece>) -> Result<()> {
-        let vertex_count: usize = pieces.iter().map(|piece| piece.vertices.len()).sum();
-        let index_count: usize = pieces.iter().map(|piece| piece.indices.len()).sum();
-        ensure!(vertex_count < u32::MAX as usize && index_count < u32::MAX as usize, "the model is too large");
-        self.vertices.reserve_exact(vertex_count);
-        self.indices.reserve_exact(index_count);
-        let skinned = pieces.iter().any(|piece| !piece.skin.is_empty());
+        ensure!(pieces.iter().map(|piece| piece.geometry.count).sum::<usize>() < u32::MAX as usize && pieces.iter().map(|piece| piece.geometry.indices.len()).sum::<usize>() < u32::MAX as usize, "the model is too large");
+        let mut shared = None;
         for piece in pieces {
-            let first_vertex = self.vertices.len();
-            let first_index = self.indices.len() as u32;
-            let index_count = piece.indices.len() as u32;
-            self.vertices.extend_from_slice(&piece.vertices);
-            if skinned {
-                self.skin.extend_from_slice(&piece.skin);
-                self.skin.resize(self.vertices.len(), SkinVertex::default());
-            }
-            self.indices.extend(piece.indices.iter().map(|index| index + first_vertex as u32));
+            let mut geometry = piece.geometry;
+            let first_vertex = self.vertices as u32;
+            let index_count = geometry.indices.len() as u32;
+            self.vertices += geometry.count;
+            geometry.first = first_vertex;
+            geometry.index_start = geometry.indices.place(first_vertex, geometry.count, self.index_bytes, &mut shared);
+            self.index_bytes = geometry.index_start + geometry.indices.size();
+            let spans = geometry.indices.spans(geometry.index_start);
             if piece.topology == Topology::Triangles {
                 self.triangles += index_count as usize / 3;
             }
-            let center = match piece.motion {
-                Motion::Node(_) => piece.vertices.iter().map(|vertex| Vec3::from(vertex.position)).sum::<Vec3>(),
-                _ => piece.posed.iter().sum(),
-            } / piece.posed.len().max(1) as f32;
+            let middle = if matches!(piece.motion, Motion::Skin(_)) { &piece.posed } else { &geometry.positions };
+            let center = middle.iter().map(|point| Vec3::from(*point)).sum::<Vec3>() / middle.len().max(1) as f32;
             if !piece.targets.is_empty() {
-                self.morphs.push(Morph { node: piece.node, first_vertex, base: piece.vertices, targets: piece.targets });
+                self.morphs.push(Morph { node: piece.node, first_vertex: first_vertex as usize, positions: std::mem::take(&mut geometry.positions), normals: std::mem::take(&mut geometry.normals), targets: piece.targets });
             }
             let key = (piece.material, piece.topology, piece.motion, piece.mirrored, piece.grounded);
             match self.batches.last_mut().filter(|batch| (batch.material, batch.topology, batch.motion, batch.mirrored, batch.grounded) == key) {
-                Some(batch) => batch.index_count += index_count,
-                None => self.batches.push(Batch { material: piece.material, topology: piece.topology, motion: piece.motion, mirrored: piece.mirrored, grounded: piece.grounded, first_index, index_count, center }),
+                Some(batch) => {
+                    batch.index_count += index_count;
+                    spans.into_iter().for_each(|span| span.add_to(&mut batch.spans));
+                }
+                None => self.batches.push(Batch { material: piece.material, topology: piece.topology, motion: piece.motion, mirrored: piece.mirrored, grounded: piece.grounded, index_count, spans, center }),
             }
+            geometry.batch = self.batches.len() - 1;
+            self.pieces.push(geometry);
         }
         Ok(())
     }

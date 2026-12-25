@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Folder, near, near3};
+use common::{Folder, near, near3, points};
 use focusviewer::gltf::GuiLight;
 use focusviewer::scene::{Alpha, BASE, Scene};
 use glam::{Mat3, Vec3};
@@ -106,13 +106,13 @@ fn face_uvs_and_flipbooks() {
     let blended = folder.open("assets/fvtest/models/block/glow.json");
     let blended = &blended.materials[blended.batches[0].material];
     assert!(blended.interpolate && blended.flipbook == material.flipbook);
-    let uvs: Vec<[f32; 2]> = scene.vertices.iter().map(|vertex| vertex.uv0).collect();
+    let uvs: Vec<[f32; 2]> = points(&scene).iter().map(|vertex| vertex.uv0).collect();
     assert!(uvs.iter().all(|uv| uv[0] <= 0.5 + 1e-4 && uv[1] <= 0.25 + 1e-4), "the uv is cropped to one frame: {uvs:?}");
     assert!(uvs.iter().any(|uv| near(uv[0], 0.5) && near(uv[1], 0.25)));
     let rotated = json!({ "textures": { "all": "fvtest:block/stone" }, "elements": [{ "from": [0, 0, 0], "to": [16, 16, 16], "faces": { "up": { "texture": "#all", "uv": [0, 0, 16, 8], "rotation": 90 } } }] });
     model(&folder, "block/rotated", rotated);
     let rotated = folder.open("assets/fvtest/models/block/rotated.json");
-    let uvs: Vec<[f32; 2]> = rotated.vertices.iter().map(|vertex| vertex.uv0).collect();
+    let uvs: Vec<[f32; 2]> = points(&rotated).iter().map(|vertex| vertex.uv0).collect();
     assert!(uvs.iter().all(|uv| uv[1] <= 0.5 + 1e-4) && uvs.iter().any(|uv| near(uv[0], 1.0)));
 }
 
@@ -144,7 +144,7 @@ fn uvlock_keeps_textures_world_aligned() {
     let read = |uvlock: bool| {
         folder.write("assets/fvtest/blockstates/slab.json", json!({ "variants": { "": { "model": "fvtest:block/slab", "y": 90, "uvlock": uvlock } } }).to_string());
         let scene = folder.open("assets/fvtest/blockstates/slab.json");
-        let mut corners: Vec<([i32; 3], [i32; 2])> = scene.vertices.iter().map(|vertex| (vertex.position.map(|value| (value * 16.0).round() as i32), vertex.uv0.map(|value| (value * 16.0).round() as i32))).collect();
+        let mut corners: Vec<([i32; 3], [i32; 2])> = points(&scene).iter().map(|vertex| (vertex.position.map(|value| (value * 16.0).round() as i32), vertex.uv0.map(|value| (value * 16.0).round() as i32))).collect();
         corners.sort();
         corners
     };
@@ -291,7 +291,7 @@ fn thumbnails_pick_the_gui_scene_and_its_lighting() {
     assert!((scene.high.y - tall).abs() < 1e-3 && (scene.low.y + tall).abs() < 1e-3, "{:?} {:?}", scene.low, scene.high);
     let block = thumbnail(&folder, "assets/fvtest/blockstates/stone.json");
     assert!(near3(block.low, scene.low) && near3(block.high, scene.high), "blockstates use the fixed isometric view: {:?} {:?}", block.low, block.high);
-    let face_shading = block.vertices.iter().all(|vertex| Vec3::from(vertex.normal).abs().max_element() > 0.999);
+    let face_shading = points(&block).iter().all(|vertex| Vec3::from(vertex.normal).abs().max_element() > 0.999);
     assert!(face_shading, "blockstate faces keep their block normals for face shading");
 }
 
@@ -341,7 +341,7 @@ fn crossed_planes_turn_so_neither_is_edge_on() {
     folder.write("assets/fvtest/blockstates/cross.json", json!({ "variants": { "": { "model": "fvtest:block/cross" } } }).to_string());
     let scene = thumbnail(&folder, "assets/fvtest/blockstates/cross.json");
     let turned = Mat3::from_rotation_x(30f32.to_radians()) * Mat3::from_rotation_y(90f32.to_radians());
-    for vertex in &scene.vertices {
+    for vertex in points(&scene) {
         let normal = Vec3::from(vertex.normal);
         let facing = (turned * normal).z.abs();
         assert!(facing > 0.5, "with [30, 90, 0] both planes face the camera at 45 degrees: {normal} {facing}");
@@ -357,9 +357,9 @@ fn shade_overrides_light_faces_from_a_fixed_direction() {
         { "from": [0, 0, 0], "to": [16, 16, 16], "shade_direction_override": "east", "faces": { "south": face } }
     ] }));
     folder.write("assets/fvtest/items/flat.json", json!({ "model": { "type": "minecraft:model", "model": "fvtest:block/flat" } }).to_string());
-    let normals: Vec<Vec3> = thumbnail(&folder, "assets/fvtest/models/block/flat.json").vertices.iter().map(|vertex| Vec3::from(vertex.normal)).collect();
+    let normals: Vec<Vec3> = points(&thumbnail(&folder, "assets/fvtest/models/block/flat.json")).iter().map(|vertex| Vec3::from(vertex.normal)).collect();
     assert!(normals.iter().any(|normal| near3(*normal, Vec3::Y)) && normals.iter().any(|normal| near3(*normal, Vec3::X)), "{normals:?}");
-    let item: Vec<Vec3> = thumbnail(&folder, "assets/fvtest/items/flat.json").vertices.iter().map(|vertex| Vec3::from(vertex.normal)).collect();
+    let item: Vec<Vec3> = points(&thumbnail(&folder, "assets/fvtest/items/flat.json")).iter().map(|vertex| Vec3::from(vertex.normal)).collect();
     assert!(item.iter().all(|normal| near3(*normal, Vec3::Z) || near3(*normal, Vec3::NEG_Z)), "item definitions ignore shade overrides: {item:?}");
 }
 
