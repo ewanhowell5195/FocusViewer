@@ -1,0 +1,77 @@
+[
+  {
+    "version": "0.5.1",
+    "date": "2026-12-24",
+    "new": [
+      "After installing, FocusViewer offers to clear the thumbnails Explorer has already made, so the new ones show"
+    ],
+    "fixed": [
+      "Thumbnails no longer go back to how they were when another app takes over a format you have ticked. The app that opens your files does not change, and formats you have not ticked keep the thumbnails they had"
+    ]
+  },
+  {
+    "version": "0.5.0",
+    "date": "2026-12-24",
+    "new": [
+      "Thumbnails and previews for `.png`, `.gif`, `.bmp`, `.webp` and `.tga` images. Small images are scaled up with crisp pixels, so pixel art is no longer tiny",
+      "Animated `.png`, `.gif` and `.webp` images play in the preview pane, and so do Minecraft textures with a `.png.mcmeta` file",
+      "Thumbnails of animated Minecraft textures only show the first frame. You can turn this off in the settings",
+      "Opening FocusViewer without a model now gives you buttons to open one or change the settings",
+      "You can add FocusViewer to the Start menu from the settings"
+    ],
+    "changed": [
+      "The settings are split into tabs, and stay open after you save. You save from the last tab, General",
+      "The settings title bar shows the version, and setup warns you before replacing a newer version with an older one",
+      "Faces that point down are not as dark",
+      "The default FOV is labelled in the menu",
+      "Updating turns on new settings that are on by default, and keeps everything you already chose"
+    ],
+    "fixed": [
+      "Changing the FOV in the preview pane no longer shows an \"Access is denied\" error, and it is now remembered",
+      "Minecraft textures with `interpolate` turned on now blend between frames",
+      "The settings no longer crash when accessibility tools read the window"
+    ]
+  },
+  {
+    "version": "0.4.0",
+    "date": "2026-12-23",
+    "new": [
+      "Minecraft Java models that use the Forge, NeoForge and Porting Lib model loaders now work, in the viewer, thumbnails and preview pane. This covers OBJ, composite and separate transforms models",
+      "The `transform` option these mod loaders add to Minecraft models is now supported"
+    ]
+  },
+  {
+    "version": "0.3.1",
+    "date": "2026-12-23",
+    "fixed": [
+      "Minecraft models ignoring their shade settings in the 3D view, eg the redstone torches on a repeater. Both `shade_direction_override` and the older `shade` are supported"
+    ]
+  },
+  {
+    "version": "0.3.0",
+    "date": "2026-12-23",
+    "intro": "The viewer's right-click menus and message boxes now use WinUI 3, to match the installer.",
+    "new": [
+      "FocusViewer now asks before it installs an update. If you say no, it will not ask again until the next version is out",
+      "There is now a \"Check for updates\" button in the settings"
+    ],
+    "changed": [
+      "Wireframes are now always drawn with 1 pixel lines, so dense models are easier to see"
+    ],
+    "fixed": [
+      "Submenus not opening while an animation is playing",
+      "Some Minecraft Java models exported from Blockbench showing as JSON instead of as a model",
+      "The installer not having an icon"
+    ]
+  },
+  {
+    "version": "0.2.0",
+    "date": "2026-12-22",
+    "intro": "The installer has been rebuilt with WinUI 3.\n\nEverything WinUI needs is inside focusviewer.exe, so there is nothing else to install. This makes the download bigger, 48 MB instead of 27 MB."
+  },
+  {
+    "version": "0.1.0",
+    "date": "2026-12-22",
+    "intro": "The first beta of FocusViewer!"
+  }
+]
