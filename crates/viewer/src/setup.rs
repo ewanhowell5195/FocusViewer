@@ -4,6 +4,7 @@ use crate::update::{self, Release};
 use anyhow::Result;
 use focusviewer::formats::FORMATS;
 use focusviewer::image::IMAGES;
+use ui::changes::Available;
 use ui::setup::{Answer, Applied, Form, NewMenu, Picked, Row, Tab, Tasks};
 
 pub struct Offer {
@@ -80,9 +81,9 @@ fn outcome(answer: Answer) -> Outcome {
 struct Worker(Option<Release>);
 
 impl Tasks for Worker {
-    fn latest(&mut self) -> std::result::Result<Option<String>, String> {
+    fn latest(&mut self) -> std::result::Result<Option<Available>, String> {
         self.0 = update::latest().map_err(|error| format!("{error:#}"))?;
-        Ok(self.0.as_ref().map(|release| release.version.clone()))
+        Ok(self.0.as_ref().map(|release| release.available.clone()))
     }
 
     fn install(&mut self) -> std::result::Result<(), String> {

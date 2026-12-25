@@ -1,4 +1,5 @@
 pub mod cache;
+mod changelog;
 pub mod claim;
 pub mod handlers;
 pub mod install;

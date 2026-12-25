@@ -1,4 +1,5 @@
 use crate::bindings::*;
+use crate::changes::{self, Available};
 use std::cell::RefCell;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -138,7 +139,7 @@ pub struct Form {
 }
 
 pub trait Tasks: Send {
-    fn latest(&mut self) -> std::result::Result<Option<String>, String>;
+    fn latest(&mut self) -> std::result::Result<Option<Available>, String>;
     fn install(&mut self) -> std::result::Result<(), String>;
     fn clear_thumbnails(&mut self) -> std::result::Result<(), String>;
 }
@@ -218,6 +219,7 @@ struct Ui {
     requests: mpsc::Sender<Request>,
     working: bool,
     area: RectInt32,
+    icon: Option<u16>,
     version: &'static str,
     newer: Option<String>,
     saves: bool,
@@ -292,7 +294,7 @@ where
     })
 }
 
-fn fail_on_error(result: Result<()>) {
+pub(crate) fn fail_on_error(result: Result<()>) {
     if let Err(error) = result {
         FAILURE.set(Some(error));
         if let Ok(app) = Application::Current() {
@@ -621,7 +623,7 @@ fn launch() -> Result<()> {
     })?
     .into_token();
 
-    UI.set(Some(Ui { window: window.clone(), root, selector, pages, bodies, footer, scroll, columns, first_frames, turn_on_png, classic, new_menu, start_menu, updates, apply, apply_text, cancel, uninstall, busy, requests, working: false, area, version: form.version, saves, newer: form.newer, offered: None }));
+    UI.set(Some(Ui { window: window.clone(), root, selector, pages, bodies, footer, scroll, columns, first_frames, turn_on_png, classic, new_menu, start_menu, updates, apply, apply_text, cancel, uninstall, busy, requests, working: false, area, icon: form.icon, version: form.version, saves, newer: form.newer, offered: None }));
     refresh()?;
     window.Activate()
 }
@@ -747,23 +749,18 @@ fn apply_choices() -> Result<()> {
     begin(Work::Answer(Answer::Apply(picked)))
 }
 
-fn offer(found: std::result::Result<Option<String>, String>) -> Result<()> {
-    let current = with_ui(|ui| {
+fn offer(found: std::result::Result<Option<Available>, String>) -> Result<()> {
+    let (window, icon, current) = with_ui(|ui| {
         set_working(ui, false)?;
-        ui.offered = found.clone().ok().flatten();
-        Ok(ui.version)
+        Ok((ui.window.clone(), ui.icon, ui.version))
     })?;
     match found {
-        Ok(Some(version)) => {
-            let question = dialog(&available_title(&version), &available_text(current, &version), Some("Update"), "Cancel")?;
-            question
-                .Closed(|_, closed| {
-                    if closed.ok().is_ok_and(|closed| closed.Result().is_ok_and(|result| result == ContentDialogResult::Primary)) {
-                        fail_on_error(begin(Work::Install));
-                    }
-                })?
-                .into_token();
-            question.ShowAsync()?;
+        Ok(Some(available)) => {
+            with_ui(|ui| {
+                ui.offered = Some(available.version.clone());
+                Ok(())
+            })?;
+            changes::offer(handle(&window)?, icon, current, available, || begin(Work::Install))?;
         }
         Ok(None) => {
             dialog(UP_TO_DATE, &up_to_date_text(current), None, "OK")?.ShowAsync()?;

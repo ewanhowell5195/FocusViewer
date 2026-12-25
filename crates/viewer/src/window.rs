@@ -395,9 +395,8 @@ mod outside {
         crate::install::keep_field_of_view(&crate::install::Place::standard()?, fov as u32)
     }
 
-    pub fn confirm_update(window: HWND, version: &str) -> Result<bool> {
-        let message = || ui::message::Message { heading: ui::setup::available_title(version), text: ui::setup::available_text(env!("CARGO_PKG_VERSION"), version), primary: Some("Update".into()), close: "Cancel".into() };
-        Ok(ui::message::ask(Some(window.0), Some(1), message)?)
+    pub fn confirm_update(window: HWND, release: &crate::update::Release) -> Result<bool> {
+        Ok(ui::changes::ask(Some(window.0), Some(1), env!("CARGO_PKG_VERSION"), &release.available)?)
     }
 
     pub fn install_update(release: &crate::update::Release) -> Result<()> {
@@ -415,7 +414,7 @@ mod outside {
     }
 
     pub fn decline_update(release: &crate::update::Release) -> Result<()> {
-        crate::install::decline_update(&crate::install::Place::standard()?, &release.version)
+        crate::install::decline_update(&crate::install::Place::standard()?, &release.available.version)
     }
 
     thread_local! {
@@ -1578,10 +1577,10 @@ fn offer_to_clear(cell: &RefCell<Viewer>, window: HWND, version: &str) {
 }
 
 fn offer_update(cell: &RefCell<Viewer>, window: HWND, release: update::Release) {
-    match ask(cell, window, || outside::confirm_update(window, &release.version)) {
+    match ask(cell, window, || outside::confirm_update(window, &release)) {
         Ok(true) => cell.borrow().fetch(move || {
             let installed = outside::install_update(&release);
-            Arrival::Updated(installed.map(|()| release.version))
+            Arrival::Updated(installed.map(|()| release.available.version))
         }),
         Ok(false) => {
             if let Err(error) = outside::decline_update(&release) {
@@ -1836,8 +1835,8 @@ mod tests {
             Ok(())
         }
 
-        pub fn confirm_update(_: HWND, version: &str) -> Result<bool> {
-            OFFERED.with_borrow_mut(|offered| offered.push(version.to_string()));
+        pub fn confirm_update(_: HWND, release: &crate::update::Release) -> Result<bool> {
+            OFFERED.with_borrow_mut(|offered| offered.push(release.available.version.clone()));
             Ok(ACCEPT_UPDATE.get())
         }
 
@@ -1855,7 +1854,7 @@ mod tests {
         }
 
         pub fn decline_update(release: &crate::update::Release) -> Result<()> {
-            DECLINED.with_borrow_mut(|declined| declined.push(release.version.clone()));
+            DECLINED.with_borrow_mut(|declined| declined.push(release.available.version.clone()));
             Ok(())
         }
 

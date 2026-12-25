@@ -3,6 +3,7 @@ mod bindings {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 mod app;
+pub mod changes;
 pub mod island;
 pub mod menu;
 pub mod message;

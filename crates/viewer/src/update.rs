@@ -1,3 +1,4 @@
+use crate::changelog;
 use crate::handlers::PROGRAM;
 use crate::install::{self, Place};
 use crate::system::wide;
@@ -5,6 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::ffi::c_void;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
+use ui::changes::{Available, Version};
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -15,14 +17,14 @@ const TIMEOUT: i32 = 30_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
-    pub version: String,
+    pub available: Available,
     download: String,
 }
 
 #[cfg(test)]
 impl Release {
     pub fn named(version: &str) -> Self {
-        Self { version: version.into(), download: format!("https://github.com/{REPOSITORY}/releases/download/v{version}/{PROGRAM}") }
+        Self { available: Available { version: version.into(), changes: Ok(Vec::new()) }, download: format!("https://github.com/{REPOSITORY}/releases/download/v{version}/{PROGRAM}") }
     }
 }
 
@@ -36,13 +38,13 @@ pub(crate) fn newer(version: &str, current: &str) -> bool {
     matches!((version_of(version), version_of(current)), (Some(version), Some(current)) if version > current)
 }
 
-fn release_of(json: &[u8]) -> Result<Release> {
+fn release_of(json: &[u8]) -> Result<(String, String)> {
     let value: serde_json::Value = serde_json::from_slice(json).context("GitHub sent a release that could not be read")?;
     let tag = value["tag_name"].as_str().context("the latest release has no tag")?;
     let download = value["assets"].as_array().into_iter().flatten().find(|asset| asset["name"].as_str() == Some(PROGRAM)).and_then(|asset| asset["browser_download_url"].as_str()).with_context(|| format!("the latest release has no {PROGRAM}"))?;
     let expected = format!("https://github.com/{REPOSITORY}/releases/download/");
     ensure!(download.starts_with(&expected), "the latest release links to {download}, which is not a FocusViewer download");
-    Ok(Release { version: tag.strip_prefix('v').unwrap_or(tag).into(), download: download.into() })
+    Ok((tag.strip_prefix('v').unwrap_or(tag).into(), download.into()))
 }
 
 pub(crate) fn due(place: &Place, now: SystemTime) -> Result<bool> {
@@ -59,7 +61,7 @@ pub(crate) fn check(place: &Place) -> Result<Option<Release>> {
     }
     install::checked_for_updates(place, now)?;
     let declined = install::declined_update(place)?;
-    Ok(latest()?.filter(|release| worth_offering(&release.version, declined.as_deref())))
+    Ok(latest()?.filter(|release| worth_offering(&release.available.version, declined.as_deref())))
 }
 
 fn worth_offering(version: &str, declined: Option<&str>) -> bool {
@@ -68,20 +70,32 @@ fn worth_offering(version: &str, declined: Option<&str>) -> bool {
 
 pub fn latest() -> Result<Option<Release>> {
     let Some(json) = get(&format!("https://api.github.com/repos/{REPOSITORY}/releases/latest"), "application/vnd.github+json")? else { return Ok(None) };
-    let release = release_of(&json)?;
-    Ok(newer(&release.version, env!("CARGO_PKG_VERSION")).then_some(release))
+    let (version, download) = release_of(&json)?;
+    let current = env!("CARGO_PKG_VERSION");
+    if !newer(&version, current) {
+        return Ok(None);
+    }
+    let changes = changes(current, &version).map_err(|error| format!("{error:#}"));
+    Ok(Some(Release { available: Available { version, changes }, download }))
+}
+
+fn changes(current: &str, latest: &str) -> Result<Vec<Version>> {
+    let url = format!("https://raw.githubusercontent.com/{REPOSITORY}/v{latest}/changelog.json");
+    let json = get(&url, "application/json")?.with_context(|| format!("{url} could not be found"))?;
+    changelog::since(&json, current, latest)
 }
 
 pub fn install(release: &Release) -> Result<()> {
+    let version = &release.available.version;
     let bytes = get(&release.download, "application/octet-stream")?.with_context(|| format!("{} could not be found", release.download))?;
-    ensure!(bytes.starts_with(b"MZ"), "the download of FocusViewer {} is not a program", release.version);
-    let folder = std::env::temp_dir().join(format!("FocusViewer-update-{}", release.version));
+    ensure!(bytes.starts_with(b"MZ"), "the download of FocusViewer {version} is not a program");
+    let folder = std::env::temp_dir().join(format!("FocusViewer-update-{version}"));
     std::fs::create_dir_all(&folder).with_context(|| format!("{} could not be created", folder.display()))?;
     let program = folder.join(PROGRAM);
     std::fs::write(&program, bytes).with_context(|| format!("{} could not be written", program.display()))?;
     let result = run(&program);
     let _ = std::fs::remove_dir_all(&folder);
-    result.with_context(|| format!("FocusViewer {} could not be installed", release.version))
+    result.with_context(|| format!("FocusViewer {version} could not be installed"))
 }
 
 fn run(program: &Path) -> Result<()> {
@@ -181,7 +195,7 @@ mod tests {
     fn a_release_gives_its_version_and_program_download() {
         let download = format!("https://github.com/{REPOSITORY}/releases/download/v0.2.0/{PROGRAM}");
         let json = serde_json::json!({ "tag_name": "v0.2.0", "assets": [{ "name": "notes.txt", "browser_download_url": "https://example.com/notes.txt" }, { "name": PROGRAM, "browser_download_url": download }] });
-        assert_eq!(release_of(json.to_string().as_bytes()).unwrap(), Release { version: "0.2.0".into(), download });
+        assert_eq!(release_of(json.to_string().as_bytes()).unwrap(), ("0.2.0".to_string(), download));
     }
 
     #[test]

@@ -114,11 +114,11 @@ pub fn press(window: HWND, key: VIRTUAL_KEY) {
     }
 }
 
-pub fn find_window(pid: u32, class: &str) -> Option<HWND> {
+pub fn find_windows(pid: u32, class: &str) -> Vec<HWND> {
     struct Search<'a> {
         pid: u32,
         class: &'a str,
-        found: Option<HWND>,
+        found: Vec<HWND>,
     }
     unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
         let search = unsafe { &mut *(data.0 as *mut Search) };
@@ -127,12 +127,15 @@ pub fn find_window(pid: u32, class: &str) -> Option<HWND> {
         let mut class = [0u16; 64];
         let length = unsafe { GetClassNameW(window, &mut class) } as usize;
         if owner == search.pid && String::from_utf16_lossy(&class[..length]) == search.class && unsafe { IsWindowVisible(window) }.as_bool() {
-            search.found = Some(window);
-            return false.into();
+            search.found.push(window);
         }
         true.into()
     }
-    let mut search = Search { pid, class, found: None };
+    let mut search = Search { pid, class, found: Vec::new() };
     let _ = unsafe { EnumDesktopWindows(Some(desktop()), Some(visit), LPARAM(&mut search as *mut Search as isize)) };
     search.found
+}
+
+pub fn find_window(pid: u32, class: &str) -> Option<HWND> {
+    find_windows(pid, class).into_iter().next()
 }

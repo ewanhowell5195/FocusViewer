@@ -3,8 +3,10 @@ mod common;
 use common::{ANSWERS, CHILD, Child, LIMIT, automation, find_window, launch, press};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
+use ui::changes::{self, Available, UPDATE_TEXT, Version, unknown_changes_text, version_title};
 use ui::menu::{self, Entry, Mark};
 use ui::message::{Message, ask};
+use ui::setup::{available_text, available_title};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -205,4 +207,55 @@ fn a_message_needs_no_owner() {
     shown.named("FocusViewer is uninstalled");
     shown.invoke("OK");
     assert!(shown.finish().starts_with("false, enabled true"));
+}
+
+fn many_changes() -> Vec<Version> {
+    let version = |number: usize| Version {
+        version: format!("1.{number}.0"),
+        date: format!("{number} December 2026"),
+        intro: (number == 1).then(|| "The first one.".into()),
+        sections: vec![("New".into(), vec![format!("Thing {number} opens `.obj` files"), "Another thing that is long enough to need a second line, so the list has to wrap its text inside the window".into()]), ("Fixed".into(), vec![format!("Bug {number}")])],
+    };
+    (1..=12).rev().map(version).collect()
+}
+
+fn update_question(owner: *mut c_void) -> String {
+    changes::ask(Some(owner), None, "1.0.0", &Available { version: "1.12.0".into(), changes: Ok(many_changes()) }).unwrap().to_string()
+}
+
+#[test]
+fn an_update_lists_every_change_since_the_current_version() {
+    let Some(shown) = show("an_update_lists_every_change_since_the_current_version", MESSAGE, update_question) else { return };
+    shown.named(&available_title("1.12.0"));
+    shown.named(&available_text("1.0.0", "1.12.0"));
+    shown.focused(UPDATE_TEXT);
+    let first = shown.named(&version_title("1.12.0"));
+    let last = shown.named(&version_title("1.1.0"));
+    for text in ["12 December 2026", "Thing 12 opens .obj files", "Bug 1", "The first one."] {
+        shown.named(text);
+    }
+    assert!(!unsafe { first.CurrentIsOffscreen() }.unwrap().as_bool());
+    assert!(unsafe { last.CurrentIsOffscreen() }.unwrap().as_bool(), "a long list is not meant to fit");
+    let scroll: IUIAutomationScrollItemPattern = unsafe { last.GetCurrentPatternAs(UIA_ScrollItemPatternId) }.unwrap();
+    unsafe { scroll.ScrollIntoView() }.unwrap();
+    wait("the oldest version", || (!unsafe { last.CurrentIsOffscreen() }.unwrap().as_bool()).then_some(()));
+    shown.invoke(UPDATE_TEXT);
+    assert_eq!(shown.finish(), given("true"));
+}
+
+#[test]
+fn escape_declines_an_update() {
+    let Some(shown) = show("escape_declines_an_update", MESSAGE, update_question) else { return };
+    shown.focused(UPDATE_TEXT);
+    press(shown.window, VK_ESCAPE);
+    assert_eq!(shown.finish(), given("false"));
+}
+
+#[test]
+fn an_update_can_be_installed_without_its_list_of_changes() {
+    let unknown = |owner| changes::ask(Some(owner), None, "1.0.0", &Available { version: "1.1.0".into(), changes: Err("the server is asleep".into()) }).unwrap().to_string();
+    let Some(shown) = show("an_update_can_be_installed_without_its_list_of_changes", MESSAGE, unknown) else { return };
+    shown.named(&unknown_changes_text("the server is asleep"));
+    shown.invoke(UPDATE_TEXT);
+    assert_eq!(shown.finish(), given("true"));
 }

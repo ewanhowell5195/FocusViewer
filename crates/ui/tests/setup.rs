@@ -1,13 +1,14 @@
 mod common;
 
-use common::{ANSWERS, CHILD, Child, LIMIT, automation, find_window, launch, press};
+use common::{ANSWERS, CHILD, Child, LIMIT, automation, find_window, find_windows, launch, press};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use ui::changes::{Available, CANCEL_TEXT, UPDATE_TEXT};
 use ui::setup::*;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, NULLREGION};
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VIRTUAL_KEY, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW, WM_CLOSE};
 
 const DONE_TITLE: &str = "Setup finished";
@@ -38,8 +39,8 @@ struct Fake {
 }
 
 impl Tasks for Fake {
-    fn latest(&mut self) -> Result<Option<String>, String> {
-        self.latest.map(|found| found.map(String::from)).map_err(String::from)
+    fn latest(&mut self) -> Result<Option<Available>, String> {
+        self.latest.map(|found| found.map(|version| Available { version: version.into(), changes: Ok(Vec::new()) })).map_err(String::from)
     }
 
     fn install(&mut self) -> Result<(), String> {
@@ -171,9 +172,13 @@ fn hidden(window: HWND) -> bool {
 
 impl Session {
     fn all(&self) -> Vec<IUIAutomationElement> {
+        self.under(&self.root)
+    }
+
+    fn under(&self, root: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
         unsafe {
             let condition = self.automation.CreateTrueCondition().unwrap();
-            let Ok(found) = self.root.FindAll(TreeScope_Descendants, &condition) else { return Vec::new() };
+            let Ok(found) = root.FindAll(TreeScope_Descendants, &condition) else { return Vec::new() };
             (0..found.Length().unwrap()).filter_map(|index| found.GetElement(index).ok()).collect()
         }
     }
@@ -192,6 +197,7 @@ impl Session {
             if let Some(value) = found() {
                 return value;
             }
+            self.child.check();
             assert!(start.elapsed() < LIMIT, "{what} never appeared");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -246,6 +252,17 @@ impl Session {
     fn dismiss(&self, message: &str) {
         self.wait_until(message, || self.named(message));
         self.invoke("CloseButton");
+    }
+
+    fn offered(&self, name: &str) -> Option<IUIAutomationElement> {
+        let window = find_windows(self.child.pid, "WinUIDesktopWin32WindowClass").into_iter().find(|window| *window != self.window && !hidden(*window))?;
+        self.under(&unsafe { self.automation.ElementFromHandle(window) }.ok()?).into_iter().find(|element| unsafe { element.CurrentName() }.is_ok_and(|found| found == name))
+    }
+
+    fn answer(&self, name: &str) {
+        let invoke: IUIAutomationInvokePattern = unsafe { self.wait_until(name, || self.offered(name)).GetCurrentPatternAs(UIA_InvokePatternId) }.unwrap();
+        unsafe { invoke.Invoke() }.unwrap();
+        self.wait_until("the question closing", || (find_windows(self.child.pid, "WinUIDesktopWin32WindowClass") == [self.window]).then_some(()));
     }
 
     fn finish(self) -> Option<String> {
@@ -673,13 +690,13 @@ fn a_found_update_asks_first_then_installs() {
     let title = available_title("9.9.9");
     session.open_tab(Tab::General);
     session.invoke(CHECK_UPDATES);
-    session.wait_until(&title, || session.named(&title));
-    assert!(session.named(&available_text(VERSION, "9.9.9")).is_some(), "the question does not give both versions");
-    session.invoke("CloseButton");
-    session.wait_until("the question closing", || session.named(&title).is_none().then_some(()));
+    session.wait_until(&title, || session.offered(&title));
+    assert!(session.offered(&available_text(VERSION, "9.9.9")).is_some(), "the question does not give both versions");
+    assert!(!unsafe { IsWindowEnabled(session.window) }.as_bool(), "the settings can be used behind the question");
+    session.answer(CANCEL_TEXT);
+    assert!(unsafe { IsWindowEnabled(session.window) }.as_bool());
     session.invoke(CHECK_UPDATES);
-    session.wait_until(&title, || session.named(&title));
-    session.invoke("PrimaryButton");
+    session.answer(UPDATE_TEXT);
     session.wait_until(UPDATED, || session.named(UPDATED));
     session.dismiss(&with_clear_question(&updated_text("9.9.9")));
     assert_eq!(session.finish().as_deref(), Some(INSTALLED));
