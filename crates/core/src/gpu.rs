@@ -23,6 +23,38 @@ pub fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, size_of_val(values)) }
 }
 
+pub struct Uploads<'a> {
+    gpu: &'a Gpu,
+    query: ID3D11Query,
+    waiting: usize,
+}
+
+impl Uploads<'_> {
+    pub fn place(&mut self, buffer: &ID3D11Buffer, at: usize, data: &[u8]) -> Result<()> {
+        for (step, part) in data.chunks(UPLOAD).enumerate() {
+            self.gpu.place(buffer, at + step * UPLOAD, part);
+            self.waiting += part.len();
+            if self.waiting >= UPLOAD {
+                self.wait()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self) -> Result<()> {
+        let mut done = 0i32;
+        unsafe {
+            self.gpu.context.End(&self.query);
+            while done == 0 {
+                self.gpu.context.GetData(&self.query, Some(&mut done as *mut i32 as *mut c_void), size_of::<i32>() as u32, 0)?;
+                std::thread::yield_now();
+            }
+        }
+        self.waiting = 0;
+        Ok(())
+    }
+}
+
 impl Gpu {
     pub fn hardware() -> Result<Self> {
         Self::create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| Self::software())
@@ -67,6 +99,12 @@ impl Gpu {
         }
     }
 
+    pub fn uploads(&self) -> Result<Uploads<'_>> {
+        let mut query = None;
+        unsafe { self.device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut query))? };
+        Ok(Uploads { gpu: self, query: made(query)?, waiting: 0 })
+    }
+
     pub fn dynamic(&self, size: usize, bind: D3D11_BIND_FLAG, stride: u32) -> Result<ID3D11Buffer> {
         let misc = if stride > 0 { D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32 } else { 0 };
         let desc = D3D11_BUFFER_DESC { ByteWidth: size as u32, Usage: D3D11_USAGE_DYNAMIC, BindFlags: bind.0 as u32, CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, MiscFlags: misc, StructureByteStride: stride };
@@ -76,11 +114,17 @@ impl Gpu {
     }
 
     pub fn write<T: Copy>(&self, buffer: &ID3D11Buffer, values: &[T]) -> Result<()> {
-        let bytes = bytes_of(values);
+        self.fill(buffer, values.iter().copied())
+    }
+
+    pub fn fill<T>(&self, buffer: &ID3D11Buffer, values: impl Iterator<Item = T>) -> Result<()> {
+        let mut size = D3D11_BUFFER_DESC::default();
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
+            buffer.GetDesc(&mut size);
             self.context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.pData as *mut u8, bytes.len());
+            let out = mapped.pData as *mut T;
+            values.take(size.ByteWidth as usize / size_of::<T>()).enumerate().for_each(|(at, value)| out.add(at).write_unaligned(value));
             self.context.Unmap(buffer, 0);
         }
         Ok(())

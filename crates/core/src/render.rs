@@ -234,7 +234,7 @@ struct Surface {
 struct Sorted {
     triangles: Vec<[u32; 3]>,
     centers: Vec<Vec3>,
-    materials: Vec<u32>,
+    materials: Vec<(u32, usize)>,
     buffer: ID3D11Buffer,
     runs: Vec<(u32, u32, usize)>,
     from: Option<Vec3>,
@@ -516,24 +516,25 @@ fn surfaces(gpu: &Gpu, scene: &Scene, views: &[Option<ID3D11ShaderResourceView>]
 }
 
 fn upload_geometry(gpu: &Gpu, scene: &mut Scene) -> Result<([Option<ID3D11Buffer>; STREAMS], ID3D11Buffer)> {
-    let pieces = std::mem::take(&mut scene.pieces);
+    let mut pieces = std::mem::take(&mut scene.pieces);
     let mut streams = [const { None }; STREAMS];
+    let mut uploads = gpu.uploads()?;
     for (stream, buffer) in streams.iter_mut().enumerate() {
         let morphs = stream == POSITION || (stream == NORMAL && scene.morphs.iter().any(Morph::has_normals));
-        if morphs || pieces.iter().any(|piece| !piece.stream(stream).is_empty()) {
-            *buffer = Some(gpu.empty(scene.vertices * STRIDES[stream], D3D11_BIND_VERTEX_BUFFER)?);
+        if !morphs && pieces.iter().all(|piece| piece.stream(stream).is_empty()) {
+            continue;
+        }
+        let buffer = buffer.insert(gpu.empty(scene.vertices * STRIDES[stream], D3D11_BIND_VERTEX_BUFFER)?);
+        for piece in &mut pieces {
+            let (start, size) = (piece.first as usize * STRIDES[stream], piece.count * STRIDES[stream]);
+            let fill = if piece.stream(stream).is_empty() { vec![if stream == COLORS { u8::MAX } else { 0 }; size] } else { Vec::new() };
+            uploads.place(buffer, start, if fill.is_empty() { piece.stream(stream) } else { &fill })?;
+            piece.free(stream);
         }
     }
     let indices = gpu.empty(scene.index_bytes, D3D11_BIND_INDEX_BUFFER)?;
-    for mut piece in pieces {
-        for (stream, buffer) in streams.iter().enumerate() {
-            let Some(buffer) = buffer else { continue };
-            let (start, size) = (piece.first as usize * STRIDES[stream], piece.count * STRIDES[stream]);
-            let fill = if piece.stream(stream).is_empty() { vec![if stream == COLORS { u8::MAX } else { 0 }; size] } else { Vec::new() };
-            gpu.place(buffer, start, if fill.is_empty() { piece.stream(stream) } else { &fill });
-            piece.free(stream);
-        }
-        gpu.place(&indices, piece.index_start, piece.indices.bytes());
+    for piece in pieces {
+        uploads.place(&indices, piece.index_start, piece.indices.bytes())?;
     }
     Ok((streams, indices))
 }
@@ -734,17 +735,16 @@ impl Model {
 
 impl Sorted {
     fn new(gpu: &Gpu, scene: &Scene) -> Result<Option<Self>> {
-        let mut triangles = Vec::new();
+        let pieces = || scene.pieces.iter().map(|piece| (piece, &scene.batches[piece.batch])).filter(|(_, batch)| batch_sorts(batch, scene.materials[batch.material].alpha));
+        let count = pieces().map(|(piece, _)| piece.indices.len() / 3).sum();
+        let mut triangles = Vec::with_capacity(count);
         let mut materials = Vec::new();
-        let mut centers = Vec::new();
-        for piece in &scene.pieces {
-            let batch = &scene.batches[piece.batch];
-            if batch_sorts(batch, scene.materials[batch.material].alpha) {
-                let point = |index: &u32| Vec3::from(piece.positions[(index - piece.first) as usize]);
-                triangles.extend(piece.indices.triangles());
-                centers.extend(piece.indices.triangles().map(|triangle| triangle.iter().map(point).sum::<Vec3>() / 3.0));
-                materials.resize(triangles.len(), batch.material as u32);
-            }
+        let mut centers = Vec::with_capacity(count);
+        for (piece, batch) in pieces() {
+            let point = |index: &u32| Vec3::from(piece.positions[(index - piece.first) as usize]);
+            triangles.extend(piece.indices.triangles());
+            centers.extend(piece.indices.triangles().map(|triangle| triangle.iter().map(point).sum::<Vec3>() / 3.0));
+            materials.push((triangles.len() as u32, batch.material));
         }
         if triangles.is_empty() {
             return Ok(None);
@@ -759,11 +759,10 @@ impl Sorted {
         }
         let mut order: Vec<(u32, u32)> = self.centers.par_iter().enumerate().map(|(index, center)| (!center.distance_squared(eye).to_bits(), index as u32)).collect();
         order.par_sort_unstable();
-        let indices: Vec<[u32; 3]> = order.iter().map(|(_, index)| self.triangles[*index as usize]).collect();
-        gpu.write(&self.buffer, &indices)?;
+        gpu.fill(&self.buffer, order.iter().map(|(_, index)| self.triangles[*index as usize]))?;
         self.runs.clear();
         for (at, (_, index)) in order.iter().enumerate() {
-            let material = self.materials[*index as usize] as usize;
+            let material = self.materials[self.materials.partition_point(|(end, _)| end <= index)].1;
             match self.runs.last_mut().filter(|run| run.2 == material) {
                 Some(run) => run.1 += 3,
                 None => self.runs.push((at as u32 * 3, 3, material)),
