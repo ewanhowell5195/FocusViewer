@@ -410,12 +410,16 @@ pub(crate) fn last_check(place: &Place) -> Result<Option<SystemTime>> {
     Ok(read_text(&place.own(), "UpdateChecked")?.and_then(|text| text.parse().ok()).map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds)))
 }
 
-pub(crate) fn declined_update(place: &Place) -> Result<Option<String>> {
+pub(crate) fn ignored_update(place: &Place) -> Result<Option<String>> {
     read_text(&place.own(), "UpdateDeclined")
 }
 
-pub(crate) fn decline_update(place: &Place, version: &str) -> Result<()> {
+pub(crate) fn ignore_update(place: &Place, version: &str) -> Result<()> {
     write_text(&place.own(), "UpdateDeclined", version)
+}
+
+pub(crate) fn stop_ignoring_updates(place: &Place) -> Result<()> {
+    remove_value(&place.own(), "UpdateDeclined")
 }
 
 pub fn previous_version(place: &Place) -> Result<Option<String>> {
@@ -762,7 +766,9 @@ pub fn uninstall(place: &Place) -> Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::update::{due, put_off};
     use std::collections::BTreeMap;
+    use ui::changes::PutOff;
     use windows::Win32::Foundation::{FreeLibrary, HMODULE};
     use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW};
     use windows::Win32::Security::{CreateWellKnownSid, DuplicateTokenEx, PSID, RevertToSelf, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenImpersonation, TokenIntegrityLevel, WinLowLabelSid};
@@ -961,17 +967,17 @@ pub(crate) mod tests {
         let sandbox = Sandbox::new("updates");
         let (from, place) = (&sandbox.from, &sandbox.place);
         let now = SystemTime::now();
-        assert!(!crate::update::due(place, now).unwrap(), "nothing is installed yet");
+        assert!(!due(place, now).unwrap(), "nothing is installed yet");
         assert!(defaults(place).unwrap().updates);
         install(from, place, &everything()).unwrap();
         assert!(current(place).unwrap().unwrap().updates);
-        assert!(crate::update::due(place, now).unwrap(), "a new install has never checked");
+        assert!(due(place, now).unwrap(), "a new install has never checked");
         checked_for_updates(place, now).unwrap();
-        assert!(!crate::update::due(place, now + Duration::from_secs(23 * 60 * 60)).unwrap());
-        assert!(crate::update::due(place, now + Duration::from_secs(25 * 60 * 60)).unwrap());
+        assert!(!due(place, now + Duration::from_secs(23 * 60 * 60)).unwrap());
+        assert!(due(place, now + Duration::from_secs(25 * 60 * 60)).unwrap());
         install(from, place, &Choices { updates: false, ..everything() }).unwrap();
         assert!(!current(place).unwrap().unwrap().updates);
-        assert!(!crate::update::due(place, now + Duration::from_secs(25 * 60 * 60)).unwrap());
+        assert!(!due(place, now + Duration::from_secs(25 * 60 * 60)).unwrap());
     }
 
     #[test]
@@ -1016,17 +1022,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_declined_update_is_remembered_until_uninstall() {
-        let sandbox = Sandbox::new("declined");
+    fn an_ignored_update_is_remembered_until_uninstall() {
+        let sandbox = Sandbox::new("ignored");
         let (from, place) = (&sandbox.from, &sandbox.place);
         install(from, place, &everything()).unwrap();
-        assert_eq!(declined_update(place).unwrap(), None);
-        decline_update(place, "9.9.9").unwrap();
-        assert_eq!(declined_update(place).unwrap().as_deref(), Some("9.9.9"));
+        assert_eq!(ignored_update(place).unwrap(), None);
+        put_off(place, "9.9.9", PutOff::Ignore).unwrap();
+        assert_eq!(ignored_update(place).unwrap().as_deref(), Some("9.9.9"));
         install(from, place, &everything()).unwrap();
-        assert_eq!(declined_update(place).unwrap().as_deref(), Some("9.9.9"), "saving settings forgot the declined update");
+        assert_eq!(ignored_update(place).unwrap().as_deref(), Some("9.9.9"), "saving settings forgot the ignored update");
         uninstall(place).unwrap();
-        assert_eq!(declined_update(place).unwrap(), None);
+        assert_eq!(ignored_update(place).unwrap(), None);
+    }
+
+    #[test]
+    fn reminding_later_waits_a_day_even_for_an_ignored_update() {
+        let sandbox = Sandbox::new("later");
+        let (from, place) = (&sandbox.from, &sandbox.place);
+        let now = SystemTime::now();
+        install(from, place, &everything()).unwrap();
+        checked_for_updates(place, now - Duration::from_secs(48 * 60 * 60)).unwrap();
+        put_off(place, "9.9.9", PutOff::Ignore).unwrap();
+        assert!(due(place, now).unwrap());
+        put_off(place, "9.9.9", PutOff::RemindLater).unwrap();
+        assert_eq!(ignored_update(place).unwrap(), None);
+        install(from, place, &everything()).unwrap();
+        assert!(!due(place, now + Duration::from_secs(23 * 60 * 60)).unwrap());
+        assert!(due(place, now + Duration::from_secs(25 * 60 * 60)).unwrap());
     }
 
     #[test]

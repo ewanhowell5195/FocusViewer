@@ -1,10 +1,10 @@
 use crate::cache;
-use crate::install::Choices;
+use crate::install::{Choices, Place};
 use crate::update::{self, Release};
 use anyhow::Result;
 use focusviewer::formats::FORMATS;
 use focusviewer::image::IMAGES;
-use ui::changes::Available;
+use ui::changes::{Available, PutOff};
 use ui::setup::{Answer, Applied, Form, NewMenu, Picked, Row, Tab, Tasks};
 
 pub struct Offer {
@@ -89,6 +89,11 @@ impl Tasks for Worker {
     fn install(&mut self) -> std::result::Result<(), String> {
         let release = self.0.as_ref().expect("an update was found before it was installed");
         update::install(release).map_err(|error| format!("{error:#}"))
+    }
+
+    fn put_off(&mut self, how: PutOff) -> std::result::Result<(), String> {
+        let release = self.0.as_ref().expect("an update was found before it was put off");
+        Place::standard().and_then(|place| update::put_off(&place, &release.available.version, how)).map_err(|error| format!("{error:#}"))
     }
 
     fn clear_thumbnails(&mut self) -> std::result::Result<(), String> {

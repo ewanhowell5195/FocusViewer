@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+use ui::changes::Decision;
 use ui::menu::{self as flyout, Mark};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
@@ -365,6 +366,7 @@ mod outside {
     use anyhow::Result;
     use focusviewer::gpu::Gpu;
     use std::cell::{Cell, RefCell};
+    use ui::changes::{Decision, PutOff};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -395,7 +397,7 @@ mod outside {
         crate::install::keep_field_of_view(&crate::install::Place::standard()?, fov as u32)
     }
 
-    pub fn confirm_update(window: HWND, release: &crate::update::Release) -> Result<bool> {
+    pub fn confirm_update(window: HWND, release: &crate::update::Release) -> Result<Decision> {
         Ok(ui::changes::ask(Some(window.0), Some(1), env!("CARGO_PKG_VERSION"), &release.available)?)
     }
 
@@ -405,7 +407,7 @@ mod outside {
 
     pub fn confirm_clearing(window: HWND, version: &str) -> Result<bool> {
         use ui::setup::{CLEAR_TEXT, KEEP_TEXT, UPDATED, with_clear_question};
-        let message = || ui::message::Message { heading: UPDATED.into(), text: with_clear_question(&format!("Version {version} is installed and opens next time.")), primary: Some(CLEAR_TEXT.into()), close: KEEP_TEXT.into() };
+        let message = || ui::message::Message { heading: UPDATED.into(), text: with_clear_question(&format!("Version {version} is installed and opens next time.")), primary: Some(CLEAR_TEXT.into()), close: KEEP_TEXT.into(), other: None };
         Ok(ui::message::ask(Some(window.0), Some(1), message)?)
     }
 
@@ -413,8 +415,8 @@ mod outside {
         crate::cache::clear_thumbnails()
     }
 
-    pub fn decline_update(release: &crate::update::Release) -> Result<()> {
-        crate::install::decline_update(&crate::install::Place::standard()?, &release.available.version)
+    pub fn put_off_update(release: &crate::update::Release, how: PutOff) -> Result<()> {
+        crate::update::put_off(&crate::install::Place::standard()?, &release.available.version, how)
     }
 
     thread_local! {
@@ -1560,7 +1562,7 @@ fn show_menu(cell: &RefCell<Viewer>, at: (i32, i32)) -> Result<()> {
     Ok(())
 }
 
-fn ask(cell: &RefCell<Viewer>, window: HWND, question: impl FnOnce() -> Result<bool>) -> Result<bool> {
+fn ask<T>(cell: &RefCell<Viewer>, window: HWND, question: impl FnOnce() -> Result<T>) -> Result<T> {
     cell.borrow_mut().in_menu = true;
     let answer = question();
     cell.borrow_mut().in_menu = false;
@@ -1578,13 +1580,13 @@ fn offer_to_clear(cell: &RefCell<Viewer>, window: HWND, version: &str) {
 
 fn offer_update(cell: &RefCell<Viewer>, window: HWND, release: update::Release) {
     match ask(cell, window, || outside::confirm_update(window, &release)) {
-        Ok(true) => cell.borrow().fetch(move || {
+        Ok(Decision::Update) => cell.borrow().fetch(move || {
             let installed = outside::install_update(&release);
             Arrival::Updated(installed.map(|()| release.available.version))
         }),
-        Ok(false) => {
-            if let Err(error) = outside::decline_update(&release) {
-                cell.borrow_mut().show_news(format!("FocusViewer could not remember that you declined the update: {error:#}"), NEWS_TIME);
+        Ok(Decision::PutOff(how)) => {
+            if let Err(error) = outside::put_off_update(&release, how) {
+                cell.borrow_mut().show_news(format!("FocusViewer could not save your choice about the update: {error:#}"), NEWS_TIME);
             }
         }
         Err(error) => cell.borrow_mut().show_news(format!("FocusViewer could not ask about the update: {error:#}"), NEWS_TIME),
@@ -1761,12 +1763,14 @@ mod tests {
     use crate::system::tests::{Folder, drop_files, isolate, window_text};
     use std::cell::{Cell, Ref};
     use std::path::Path;
+    use ui::changes::PutOff;
     use windows::Win32::System::SystemServices::MK_LBUTTON;
 
     pub mod outside {
         use anyhow::{Result, bail};
         use focusviewer::gpu::Gpu;
         use std::cell::{Cell, RefCell};
+        use ui::changes::{Decision, PutOff};
         use std::ffi::OsString;
         use std::path::PathBuf;
         use windows::Win32::Foundation::HWND;
@@ -1793,8 +1797,8 @@ mod tests {
             pub static SPAWN_FAILS: Cell<bool> = const { Cell::new(false) };
             pub static COPIED: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
             pub static OFFERED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-            pub static ACCEPT_UPDATE: Cell<bool> = const { Cell::new(false) };
-            pub static DECLINED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+            pub static DECISION: Cell<Decision> = const { Cell::new(Decision::PutOff(PutOff::RemindLater)) };
+            pub static PUT_OFF: RefCell<Vec<(String, PutOff)>> = const { RefCell::new(Vec::new()) };
             pub static CLEAR_OFFERS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
             pub static ACCEPT_CLEARING: Cell<bool> = const { Cell::new(false) };
         }
@@ -1808,8 +1812,8 @@ mod tests {
             SPAWN_FAILS.set(false);
             COPIED.take();
             OFFERED.take();
-            ACCEPT_UPDATE.set(false);
-            DECLINED.take();
+            DECISION.set(Decision::PutOff(PutOff::RemindLater));
+            PUT_OFF.take();
             CLEAR_OFFERS.take();
             ACCEPT_CLEARING.set(false);
         }
@@ -1835,9 +1839,9 @@ mod tests {
             Ok(())
         }
 
-        pub fn confirm_update(_: HWND, release: &crate::update::Release) -> Result<bool> {
+        pub fn confirm_update(_: HWND, release: &crate::update::Release) -> Result<Decision> {
             OFFERED.with_borrow_mut(|offered| offered.push(release.available.version.clone()));
-            Ok(ACCEPT_UPDATE.get())
+            Ok(DECISION.get())
         }
 
         pub fn install_update(_: &crate::update::Release) -> Result<()> {
@@ -1853,8 +1857,8 @@ mod tests {
             Ok(())
         }
 
-        pub fn decline_update(release: &crate::update::Release) -> Result<()> {
-            DECLINED.with_borrow_mut(|declined| declined.push(release.available.version.clone()));
+        pub fn put_off_update(release: &crate::update::Release, how: PutOff) -> Result<()> {
+            PUT_OFF.with_borrow_mut(|put_off| put_off.push((release.available.version.clone(), how)));
             Ok(())
         }
 
@@ -2358,17 +2362,20 @@ mod tests {
         let test = Test::open("still.glb");
         let found = || Arrival::Found(Ok(Some(update::Release::named("9.9.9"))));
         let installed = |viewer: &Viewer| viewer.notes().iter().any(|note| note.text == "FocusViewer 9.9.9 is installed and opens next time");
-        test.viewer().fetch(found);
-        test.wait(|_| outside::OFFERED.with_borrow(|offered| !offered.is_empty()));
-        assert_eq!(outside::OFFERED.take(), ["9.9.9"]);
-        test.pump();
-        assert!(!installed(&test.viewer()), "a declined update was installed");
-        assert_eq!(outside::DECLINED.take(), ["9.9.9"]);
-        outside::ACCEPT_UPDATE.set(true);
+        for how in [PutOff::RemindLater, PutOff::Ignore] {
+            outside::DECISION.set(Decision::PutOff(how));
+            test.viewer().fetch(found);
+            test.wait(|_| outside::OFFERED.with_borrow(|offered| !offered.is_empty()));
+            assert_eq!(outside::OFFERED.take(), ["9.9.9"]);
+            test.pump();
+            assert!(!installed(&test.viewer()), "an update was installed after {how:?}");
+            assert_eq!(outside::PUT_OFF.take(), [("9.9.9".into(), how)]);
+        }
+        outside::DECISION.set(Decision::Update);
         test.viewer().fetch(found);
         test.wait(installed);
         assert_eq!(outside::OFFERED.take(), ["9.9.9"]);
-        assert!(outside::DECLINED.take().is_empty());
+        assert!(outside::PUT_OFF.take().is_empty());
     }
 
     #[test]

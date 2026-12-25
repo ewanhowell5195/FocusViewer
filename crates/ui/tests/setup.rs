@@ -3,7 +3,7 @@ mod common;
 use common::{ANSWERS, CHILD, Child, LIMIT, automation, find_window, find_windows, launch, press};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use ui::changes::{Available, CANCEL_TEXT, UPDATE_TEXT};
+use ui::changes::{Available, IGNORE_TEXT, PutOff, REMIND_TEXT, UPDATE_TEXT};
 use ui::setup::*;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, NULLREGION};
@@ -29,12 +29,15 @@ fn saved(needs_admin: bool) -> Outcome {
 const VERSION: &str = "1.2.3";
 const INSTALLED: &str = "installed the update";
 const LOCKED: &str = "the cache is locked";
+const UNSAVED: &str = "6.6.6";
+const READ_ONLY: &str = "the registry is read only";
 const CLEARED_CACHE: &str = "cleared the thumbnails";
 
 type Latest = Result<Option<&'static str>, &'static str>;
 
 struct Fake {
     latest: Latest,
+    put_off: Vec<PutOff>,
     answers: PathBuf,
 }
 
@@ -45,6 +48,15 @@ impl Tasks for Fake {
 
     fn install(&mut self) -> Result<(), String> {
         std::fs::write(&self.answers, INSTALLED).unwrap();
+        Ok(())
+    }
+
+    fn put_off(&mut self, how: PutOff) -> Result<(), String> {
+        if self.latest == Ok(Some(UNSAVED)) {
+            return Err(READ_ONLY.into());
+        }
+        self.put_off.push(how);
+        std::fs::write(&self.answers, format!("{:?}", self.put_off)).unwrap();
         Ok(())
     }
 
@@ -120,7 +132,7 @@ fn installed_form() -> Form {
 fn open_updating(test: &str, form: fn() -> Form, outcome: Outcome, latest: Latest) -> Option<Session> {
     if std::env::var(CHILD).as_deref() == Ok(test) {
         let answers = PathBuf::from(std::env::var(ANSWERS).unwrap());
-        let fake = Fake { latest, answers: answers.clone() };
+        let fake = Fake { latest, put_off: Vec::new(), answers: answers.clone() };
         let result = run(
             form(),
             |answer| {
@@ -263,6 +275,10 @@ impl Session {
         let invoke: IUIAutomationInvokePattern = unsafe { self.wait_until(name, || self.offered(name)).GetCurrentPatternAs(UIA_InvokePatternId) }.unwrap();
         unsafe { invoke.Invoke() }.unwrap();
         self.wait_until("the question closing", || (find_windows(self.child.pid, "WinUIDesktopWin32WindowClass") == [self.window]).then_some(()));
+    }
+
+    fn idle(&self) {
+        self.wait_until("the end of the work", || unsafe { self.wait(CANCEL).CurrentIsEnabled() }.unwrap().as_bool().then_some(()));
     }
 
     fn finish(self) -> Option<String> {
@@ -693,13 +709,38 @@ fn a_found_update_asks_first_then_installs() {
     session.wait_until(&title, || session.offered(&title));
     assert!(session.offered(&available_text(VERSION, "9.9.9")).is_some(), "the question does not give both versions");
     assert!(!unsafe { IsWindowEnabled(session.window) }.as_bool(), "the settings can be used behind the question");
-    session.answer(CANCEL_TEXT);
-    assert!(unsafe { IsWindowEnabled(session.window) }.as_bool());
-    session.invoke(CHECK_UPDATES);
     session.answer(UPDATE_TEXT);
+    assert!(unsafe { IsWindowEnabled(session.window) }.as_bool());
     session.wait_until(UPDATED, || session.named(UPDATED));
     session.dismiss(&with_clear_question(&updated_text("9.9.9")));
     assert_eq!(session.finish().as_deref(), Some(INSTALLED));
+}
+
+#[test]
+fn a_found_update_can_be_put_off_or_ignored() {
+    let Some(session) = open_updating("a_found_update_can_be_put_off_or_ignored", installed_form, done(DONE_TITLE, DONE_TEXT), Ok(Some("9.9.9"))) else { return };
+    session.open_tab(Tab::General);
+    for text in [REMIND_TEXT, IGNORE_TEXT] {
+        session.invoke(CHECK_UPDATES);
+        session.answer(text);
+        assert!(unsafe { IsWindowEnabled(session.window) }.as_bool());
+        session.idle();
+    }
+    session.invoke(CANCEL);
+    assert_eq!(session.finish().as_deref(), Some("[RemindLater, Ignore]"));
+}
+
+#[test]
+fn an_unsaved_choice_about_an_update_says_why() {
+    let Some(session) = open_updating("an_unsaved_choice_about_an_update_says_why", installed_form, done(DONE_TITLE, DONE_TEXT), Ok(Some(UNSAVED))) else { return };
+    session.open_tab(Tab::General);
+    session.invoke(CHECK_UPDATES);
+    session.answer(IGNORE_TEXT);
+    session.wait_until(PUT_OFF_FAILED, || session.named(PUT_OFF_FAILED));
+    session.dismiss(READ_ONLY);
+    session.wait_until("the message closing", || session.named(PUT_OFF_FAILED).is_none().then_some(()));
+    session.invoke(CANCEL);
+    assert_eq!(session.finish(), None);
 }
 
 #[test]

@@ -27,7 +27,7 @@ fn tell_after(work: impl FnOnce() -> (Done, bool)) -> bool {
     let shown = if ui::runtime::ready() {
         ui::message::ask(None, Some(1), || {
             let (done, _) = told.insert(work.take().expect("a message is only made once")());
-            Message { heading: done.title.clone(), text: done.text.clone(), primary: None, close: "OK".into() }
+            Message { heading: done.title.clone(), text: done.text.clone(), primary: None, close: "OK".into(), other: None }
         })
         .map(drop)
         .map_err(|error| format!("\n\nThe usual message window could not be shown: {error}"))

@@ -3,7 +3,7 @@ mod common;
 use common::{ANSWERS, CHILD, Child, LIMIT, automation, find_window, launch, press};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
-use ui::changes::{self, Available, UPDATE_TEXT, Version, unknown_changes_text, version_title};
+use ui::changes::{self, Available, IGNORE_TEXT, REMIND_TEXT, UPDATE_TEXT, Version, unknown_changes_text, version_title};
 use ui::menu::{self, Entry, Mark};
 use ui::message::{Message, ask};
 use ui::setup::{available_text, available_title};
@@ -152,7 +152,7 @@ fn the_keyboard_reaches_into_a_submenu() {
 }
 
 fn question(owner: *mut c_void) -> String {
-    let message = || Message { heading: "An update is ready".into(), text: "It keeps your settings.".into(), primary: Some("Update".into()), close: "Cancel".into() };
+    let message = || Message { heading: "An update is ready".into(), text: "It keeps your settings.".into(), primary: Some("Update".into()), close: "Cancel".into(), other: None };
     ask(Some(owner), None, message).unwrap().to_string()
 }
 
@@ -202,7 +202,7 @@ fn closing_a_question_cancels_it() {
 
 #[test]
 fn a_message_needs_no_owner() {
-    let alone = |_| ask(None, None, || Message { heading: "FocusViewer is uninstalled".into(), text: "All gone.".into(), primary: None, close: "OK".into() }).unwrap().to_string();
+    let alone = |_| ask(None, None, || Message { heading: "FocusViewer is uninstalled".into(), text: "All gone.".into(), primary: None, close: "OK".into(), other: None }).unwrap().to_string();
     let Some(shown) = show("a_message_needs_no_owner", MESSAGE, alone) else { return };
     shown.named("FocusViewer is uninstalled");
     shown.invoke("OK");
@@ -220,7 +220,7 @@ fn many_changes() -> Vec<Version> {
 }
 
 fn update_question(owner: *mut c_void) -> String {
-    changes::ask(Some(owner), None, "1.0.0", &Available { version: "1.12.0".into(), changes: Ok(many_changes()) }).unwrap().to_string()
+    changes::ask(Some(owner), None, "1.0.0", &Available { version: "1.12.0".into(), changes: Ok(many_changes()) }).map(|decision| format!("{decision:?}")).unwrap()
 }
 
 #[test]
@@ -240,22 +240,38 @@ fn an_update_lists_every_change_since_the_current_version() {
     unsafe { scroll.ScrollIntoView() }.unwrap();
     wait("the oldest version", || (!unsafe { last.CurrentIsOffscreen() }.unwrap().as_bool()).then_some(()));
     shown.invoke(UPDATE_TEXT);
-    assert_eq!(shown.finish(), given("true"));
+    assert_eq!(shown.finish(), given("Update"));
 }
 
 #[test]
-fn escape_declines_an_update() {
-    let Some(shown) = show("escape_declines_an_update", MESSAGE, update_question) else { return };
+fn escape_puts_an_update_off_until_later() {
+    let Some(shown) = show("escape_puts_an_update_off_until_later", MESSAGE, update_question) else { return };
     shown.focused(UPDATE_TEXT);
     press(shown.window, VK_ESCAPE);
-    assert_eq!(shown.finish(), given("false"));
+    assert_eq!(shown.finish(), given("PutOff(RemindLater)"));
+}
+
+#[test]
+fn an_update_can_be_put_off_until_later() {
+    let Some(shown) = show("an_update_can_be_put_off_until_later", MESSAGE, update_question) else { return };
+    shown.focused(UPDATE_TEXT);
+    shown.invoke(REMIND_TEXT);
+    assert_eq!(shown.finish(), given("PutOff(RemindLater)"));
+}
+
+#[test]
+fn an_update_can_be_ignored() {
+    let Some(shown) = show("an_update_can_be_ignored", MESSAGE, update_question) else { return };
+    shown.focused(UPDATE_TEXT);
+    shown.invoke(IGNORE_TEXT);
+    assert_eq!(shown.finish(), given("PutOff(Ignore)"));
 }
 
 #[test]
 fn an_update_can_be_installed_without_its_list_of_changes() {
-    let unknown = |owner| changes::ask(Some(owner), None, "1.0.0", &Available { version: "1.1.0".into(), changes: Err("the server is asleep".into()) }).unwrap().to_string();
+    let unknown = |owner| changes::ask(Some(owner), None, "1.0.0", &Available { version: "1.1.0".into(), changes: Err("the server is asleep".into()) }).map(|decision| format!("{decision:?}")).unwrap();
     let Some(shown) = show("an_update_can_be_installed_without_its_list_of_changes", MESSAGE, unknown) else { return };
     shown.named(&unknown_changes_text("the server is asleep"));
     shown.invoke(UPDATE_TEXT);
-    assert_eq!(shown.finish(), given("true"));
+    assert_eq!(shown.finish(), given("Update"));
 }

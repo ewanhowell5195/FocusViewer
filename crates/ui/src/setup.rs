@@ -1,5 +1,5 @@
 use crate::bindings::*;
-use crate::changes::{self, Available};
+use crate::changes::{self, Available, Decision, PutOff};
 use std::cell::RefCell;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -35,6 +35,7 @@ pub const CHECK_UPDATES_TEXT: &str = "Check for updates";
 pub const UP_TO_DATE: &str = "FocusViewer is up to date";
 pub const CHECK_FAILED: &str = "Update check failed";
 pub const UPDATE_FAILED: &str = "Update failed";
+pub const PUT_OFF_FAILED: &str = "Your choice could not be saved";
 pub const FAILED: &str = "Setup failed";
 pub const UPDATED: &str = "FocusViewer is updated";
 pub const NEWER_INSTALLED: &str = "A newer version is already installed";
@@ -141,6 +142,7 @@ pub struct Form {
 pub trait Tasks: Send {
     fn latest(&mut self) -> std::result::Result<Option<Available>, String>;
     fn install(&mut self) -> std::result::Result<(), String>;
+    fn put_off(&mut self, how: PutOff) -> std::result::Result<(), String>;
     fn clear_thumbnails(&mut self) -> std::result::Result<(), String>;
 }
 
@@ -180,6 +182,7 @@ enum Work {
     Answer(Answer),
     Check,
     Install,
+    PutOff(PutOff),
     ClearThumbnails,
 }
 
@@ -267,6 +270,10 @@ where
                     Work::Install => {
                         let installed = guarded(|| tasks.install());
                         Box::new(move || installed_update(installed))
+                    }
+                    Work::PutOff(how) => {
+                        let saved = guarded(|| tasks.put_off(how));
+                        Box::new(move || put_off_update(saved))
                     }
                     Work::ClearThumbnails => {
                         let cleared = guarded(|| tasks.clear_thumbnails());
@@ -760,7 +767,7 @@ fn offer(found: std::result::Result<Option<Available>, String>) -> Result<()> {
                 ui.offered = Some(available.version.clone());
                 Ok(())
             })?;
-            changes::offer(handle(&window)?, icon, current, available, || begin(Work::Install))?;
+            changes::offer(handle(&window)?, icon, current, available, decide)?;
         }
         Ok(None) => {
             dialog(UP_TO_DATE, &up_to_date_text(current), None, "OK")?.ShowAsync()?;
@@ -768,6 +775,21 @@ fn offer(found: std::result::Result<Option<Available>, String>) -> Result<()> {
         Err(error) => {
             dialog(CHECK_FAILED, &error, None, "OK")?.ShowAsync()?;
         }
+    }
+    Ok(())
+}
+
+fn decide(decision: Decision) -> Result<()> {
+    begin(match decision {
+        Decision::Update => Work::Install,
+        Decision::PutOff(how) => Work::PutOff(how),
+    })
+}
+
+fn put_off_update(saved: std::result::Result<(), String>) -> Result<()> {
+    with_ui(|ui| set_working(ui, false))?;
+    if let Err(error) = saved {
+        dialog(PUT_OFF_FAILED, &error, None, "OK")?.ShowAsync()?;
     }
     Ok(())
 }

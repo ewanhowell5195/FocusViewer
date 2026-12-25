@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::ffi::c_void;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
-use ui::changes::{Available, Version};
+use ui::changes::{Available, PutOff, Version};
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -60,12 +60,22 @@ pub(crate) fn check(place: &Place) -> Result<Option<Release>> {
         return Ok(None);
     }
     install::checked_for_updates(place, now)?;
-    let declined = install::declined_update(place)?;
-    Ok(latest()?.filter(|release| worth_offering(&release.available.version, declined.as_deref())))
+    let ignored = install::ignored_update(place)?;
+    Ok(latest()?.filter(|release| worth_offering(&release.available.version, ignored.as_deref())))
 }
 
-fn worth_offering(version: &str, declined: Option<&str>) -> bool {
-    declined.is_none_or(|declined| newer(version, declined))
+fn worth_offering(version: &str, ignored: Option<&str>) -> bool {
+    ignored.is_none_or(|ignored| newer(version, ignored))
+}
+
+pub(crate) fn put_off(place: &Place, version: &str, how: PutOff) -> Result<()> {
+    match how {
+        PutOff::Ignore => install::ignore_update(place, version),
+        PutOff::RemindLater => {
+            install::stop_ignoring_updates(place)?;
+            install::checked_for_updates(place, SystemTime::now())
+        }
+    }
 }
 
 pub fn latest() -> Result<Option<Release>> {
@@ -184,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn a_declined_version_is_only_offered_again_once_a_newer_one_is_out() {
+    fn an_ignored_version_is_only_offered_again_once_a_newer_one_is_out() {
         assert!(worth_offering("0.3.0", None));
         assert!(!worth_offering("0.3.0", Some("0.3.0")));
         assert!(worth_offering("0.3.1", Some("0.3.0")));

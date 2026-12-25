@@ -1,5 +1,5 @@
 use crate::bindings::*;
-use crate::message::{Message, Popup, show};
+use crate::message::{Message, Popup, Pressed, show};
 use crate::setup::{add, available_text, available_title, columns, edges, element, fail_on_error, label, place, resource, rows};
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -9,7 +9,30 @@ use windows_collections::IVector;
 use windows_core::{Interface, Result};
 
 pub const UPDATE_TEXT: &str = "Update";
-pub const CANCEL_TEXT: &str = "Cancel";
+pub const REMIND_TEXT: &str = "Remind me later";
+pub const IGNORE_TEXT: &str = "Ignore this update";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PutOff {
+    RemindLater,
+    Ignore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Decision {
+    Update,
+    PutOff(PutOff),
+}
+
+impl From<Pressed> for Decision {
+    fn from(pressed: Pressed) -> Self {
+        match pressed {
+            Pressed::Primary => Self::Update,
+            Pressed::Close => Self::PutOff(PutOff::RemindLater),
+            Pressed::Other => Self::PutOff(PutOff::Ignore),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Version {
@@ -105,16 +128,16 @@ fn list(changes: &std::result::Result<Vec<Version>, String>) -> Result<StackPane
 }
 
 fn message(current: &str, available: &Available) -> Message {
-    Message { heading: available_title(&available.version), text: available_text(current, &available.version), primary: Some(UPDATE_TEXT.into()), close: CANCEL_TEXT.into() }
+    Message { heading: available_title(&available.version), text: available_text(current, &available.version), primary: Some(UPDATE_TEXT.into()), close: REMIND_TEXT.into(), other: Some(IGNORE_TEXT.into()) }
 }
 
-pub fn ask(owner: Option<*mut c_void>, icon: Option<u16>, current: &str, available: &Available) -> Result<bool> {
-    show(owner, icon, || Ok((message(current, available), Some(list(&available.changes)?))))
+pub fn ask(owner: Option<*mut c_void>, icon: Option<u16>, current: &str, available: &Available) -> Result<Decision> {
+    Ok(show(owner, icon, || Ok((message(current, available), Some(list(&available.changes)?))))?.into())
 }
 
 struct Offer {
     popup: Popup,
-    accepted: fn() -> Result<()>,
+    decided: fn(Decision) -> Result<()>,
 }
 
 thread_local! {
@@ -125,15 +148,15 @@ fn later(work: impl Fn() -> Result<()> + Send + Sync + 'static) {
     fail_on_error(DispatcherQueue::GetForCurrentThread().and_then(|queue| queue.TryEnqueue(&DispatcherQueueHandler::new(move || fail_on_error(work())))).map(drop));
 }
 
-fn answer(yes: bool) -> Result<()> {
+fn answer(pressed: Pressed) -> Result<()> {
     let Some(offer) = OFFER.take() else { return Ok(()) };
-    let accepted = offer.accepted;
+    let decided = offer.decided;
     drop(offer);
-    if yes { accepted() } else { Ok(()) }
+    decided(pressed.into())
 }
 
 // WinUI draws nothing while a message loop runs inside one of its own handlers, so setup cannot wait on ask.
-pub(crate) fn offer(owner: HWND, icon: Option<u16>, current: &'static str, available: Available, accepted: fn() -> Result<()>) -> Result<()> {
+pub(crate) fn offer(owner: HWND, icon: Option<u16>, current: &'static str, available: Available, decided: fn(Decision) -> Result<()>) -> Result<()> {
     let fill = Arc::new(move || {
         OFFER.with_borrow(|offer| match offer {
             Some(offer) => offer.popup.fill(&message(current, &available), Some(&list(&available.changes)?)),
@@ -144,7 +167,7 @@ pub(crate) fn offer(owner: HWND, icon: Option<u16>, current: &'static str, avail
         let fill = fill.clone();
         later(move || fill());
     };
-    let popup = Popup::open(Some(owner), icon, loaded, |yes| later(move || answer(yes)))?;
-    OFFER.set(Some(Offer { popup, accepted }));
+    let popup = Popup::open(Some(owner), icon, loaded, |pressed| later(move || answer(pressed)))?;
+    OFFER.set(Some(Offer { popup, decided }));
     Ok(())
 }
