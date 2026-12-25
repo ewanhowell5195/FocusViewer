@@ -40,7 +40,7 @@ pub fn ask(input: &mut impl Write, output: &mut impl Read, path: &Path, size: u3
 }
 
 fn draw(renderer: &mut Option<Renderer>, path: &Path, size: u32) -> Result<Vec<u8>> {
-    let mut scene = Scene::open_thumbnail(path)?;
+    let mut scene = Scene::open_thumbnail(path, size)?;
     let renderer = match renderer {
         Some(renderer) => renderer,
         None => renderer.insert(Renderer::new(Gpu::hardware()?)?),

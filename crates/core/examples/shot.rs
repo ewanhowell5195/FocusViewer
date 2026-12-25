@@ -3,7 +3,7 @@ use focusviewer::camera::Camera;
 use focusviewer::gpu::Gpu;
 use focusviewer::image::encode_png;
 use focusviewer::render::{Background, Model, Options, Quality, Renderer, Wire, Wireframe, thumbnail};
-use focusviewer::scene::Scene;
+use focusviewer::scene::{Load, Scene};
 use std::time::Instant;
 
 fn main() -> Result<()> {
@@ -16,14 +16,15 @@ fn main() -> Result<()> {
     let mut renderer = Renderer::new(if args.iter().any(|arg| arg == "--warp") { Gpu::software()? } else { Gpu::hardware()? })?;
     lap("device");
     if args.iter().any(|arg| arg == "--explorer") {
-        let mut scene = Scene::open_thumbnail(args[0].as_ref())?;
+        let mut scene = Scene::open_thumbnail(args[0].as_ref(), width)?;
         let pixels = thumbnail(&mut renderer, &mut scene, width)?;
         for problem in &scene.problems {
             println!("problem: {problem}");
         }
         return save(&pixels, args.get(1).context("no output path")?, width, width);
     }
-    let mut scene = if args.iter().any(|arg| arg == "--materials") { Scene::open_swatches(args[0].as_ref())? } else { Scene::open(args[0].as_ref())? };
+    let device = renderer.gpu.device.clone();
+    let mut scene = Scene::open_as(args[0].as_ref(), Load { swatches: args.iter().any(|arg| arg == "--materials"), device: Some(&|| Some(device.clone())), ..Default::default() })?;
     lap("scene");
     let thumbnail = args.iter().any(|arg| arg == "--thumbnail");
     let quality = if thumbnail { Quality::thumbnail(scene.triangles, width) } else { Quality::viewer(scene.triangles) };

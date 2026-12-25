@@ -1,11 +1,12 @@
 use crate::{Using, failed, read_all, this_library};
 use anyhow::{Context, Result, anyhow, ensure};
+use focusviewer::disk::Input;
 use focusviewer::formats::strip;
 use focusviewer::gpu::Gpu;
 use focusviewer::image::{Pixels, decode, fit};
 use focusviewer::picture::meta_path;
 use focusviewer::render::{Renderer, thumbnail};
-use focusviewer::scene::Scene;
+use focusviewer::scene::{Load, Scene};
 use std::cell::RefCell;
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
@@ -86,7 +87,7 @@ impl FileThumbnail {
 }
 
 fn render(bytes: Vec<u8>, size: u32) -> Result<Vec<u8>> {
-    let mut scene = Scene::parse_thumbnail(bytes, None)?;
+    let mut scene = Scene::load(Input::Memory(bytes), None, Load { thumbnail: Some(size), ..Default::default() })?;
     let mut shared = RENDERER.lock().unwrap_or_else(PoisonError::into_inner);
     let mut renderer = match shared.0.take() {
         Some(renderer) => renderer,

@@ -2,7 +2,7 @@ use focusviewer::disk::Input;
 use focusviewer::geometry::STREAMS;
 use focusviewer::gpu::Gpu;
 use focusviewer::render::{Renderer, thumbnail};
-use focusviewer::scene::Scene;
+use focusviewer::scene::{Load, Scene};
 use std::path::{Path, PathBuf};
 
 struct Fixture {
@@ -88,7 +88,7 @@ fn every_fixture_reads_the_same_each_time() {
 fn every_fixture_reads_the_same_in_parts_as_in_one_go() {
     for fixture in FIXTURES {
         let path = models().join(fixture.path);
-        let load = |input: Input| Scene::load(input, Some(&path), false, false).unwrap_or_else(|error| panic!("{}: {error:#}", fixture.path));
+        let load = |input: Input| Scene::load(input, Some(&path), Load::default()).unwrap_or_else(|error| panic!("{}: {error:#}", fixture.path));
         let (parts, whole) = (load(Input::disk(&path).unwrap()), load(Input::Memory(std::fs::read(&path).unwrap())));
         assert_eq!((parts.triangles, parts.vertices, parts.index_bytes, parts.images.len()), (whole.triangles, whole.vertices, whole.index_bytes, whole.images.len()), "{}", fixture.path);
         for (a, b) in parts.pieces.iter().zip(&whole.pieces) {

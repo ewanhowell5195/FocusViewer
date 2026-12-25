@@ -9,22 +9,24 @@ use crate::watch::Watch;
 use anyhow::{Result, anyhow};
 use glam::{Vec2, Vec3};
 use focusviewer::camera::{Camera, FOV, View, box_radius};
+use focusviewer::disk::Input;
 use focusviewer::image::IMAGES;
 use focusviewer::picture::{Picture, Shot, meta_path};
 use focusviewer::render::{Background, Canvas, Model, Options, Quality, Renderer, Wire, Wireframe};
-use focusviewer::scene::Scene;
+use focusviewer::scene::{Load, Scene};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::f32::consts::{PI, TAU};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use ui::changes::Decision;
 use ui::menu::{self as flyout, Mark};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW};
@@ -72,6 +74,8 @@ pub enum Source {
     Bytes(Arc<Vec<u8>>),
 }
 
+type Device = OnceLock<Option<ID3D11Device>>;
+
 enum Loaded {
     Scene(Box<Scene>),
     Picture(Box<Picture>),
@@ -83,19 +87,17 @@ impl Source {
         path.extension().is_some_and(|extension| IMAGES.iter().any(|image| extension.eq_ignore_ascii_case(image))).then_some(path)
     }
 
-    fn load(&self, swatches: bool) -> Result<Loaded> {
+    fn load(&self, swatches: bool, device: &Device) -> Result<Loaded> {
         match self.image() {
             Some(path) => Picture::open(path).map(|picture| Loaded::Picture(Box::new(picture))),
-            None => self.scene(swatches).map(|scene| Loaded::Scene(Box::new(scene))),
+            None => self.scene(Load { swatches, device: Some(&|| device.wait().clone()), ..Default::default() }).map(|scene| Loaded::Scene(Box::new(scene))),
         }
     }
 
-    fn scene(&self, swatches: bool) -> Result<Scene> {
-        match (self, swatches) {
-            (Source::File(path), false) => Scene::open(path),
-            (Source::File(path), true) => Scene::open_swatches(path),
-            (Source::Bytes(bytes), false) => Scene::parse(bytes.to_vec(), None),
-            (Source::Bytes(bytes), true) => Scene::parse_swatches(bytes.to_vec(), None),
+    fn scene(&self, load: Load) -> Result<Scene> {
+        match self {
+            Source::File(path) => Scene::open_as(path, load),
+            Source::Bytes(bytes) => Scene::load(Input::Memory(bytes.to_vec()), None, load),
         }
     }
 }
@@ -297,6 +299,7 @@ pub struct Viewer {
     wire: Wire,
     invert: bool,
     materials: bool,
+    device: Arc<Device>,
     hidden: BTreeSet<String>,
     info: bool,
     windowed: Option<WINDOWPLACEMENT>,
@@ -532,6 +535,7 @@ impl Viewer {
             wire: Wire::Front,
             invert: false,
             materials: false,
+            device: Arc::default(),
             hidden: BTreeSet::new(),
             info: false,
             windowed: None,
@@ -582,11 +586,18 @@ impl Viewer {
     }
 
     fn start_device(&mut self) {
+        let device = Arc::<Device>::default();
+        self.device = device.clone();
         if self.embedded && let Some(screen) = unpark().and_then(|renderer| Screen::new(renderer, self.window).ok()) {
+            let _ = device.set(Some(screen.renderer.gpu.device.clone()));
             self.screen = Some(screen);
             return;
         }
-        self.fetch(|| Arrival::Device(outside::device().and_then(Renderer::new).map(Box::new)));
+        self.fetch(move || {
+            let gpu = outside::device();
+            let _ = device.set(gpu.as_ref().ok().map(|gpu| gpu.device.clone()));
+            Arrival::Device(gpu.and_then(Renderer::new).map(Box::new))
+        });
     }
 
     fn load(&mut self, source: Source) {
@@ -599,13 +610,14 @@ impl Viewer {
         }
         let load = self.load;
         let swatches = self.materials;
+        let device = self.device.clone();
         self.source = Some(source.clone());
         self.show_title(None);
         if let Some(json) = json::read(&source) {
             return self.show_text(json);
         }
         self.fetch(move || {
-            let loaded = catch_unwind(AssertUnwindSafe(|| source.load(swatches))).unwrap_or_else(|_| Err(anyhow!("the file is damaged in a way that could not be handled")));
+            let loaded = catch_unwind(AssertUnwindSafe(|| source.load(swatches, &device))).unwrap_or_else(|_| Err(anyhow!("the file is damaged in a way that could not be handled")));
             Arrival::Loaded(load, loaded)
         });
         self.redraw();

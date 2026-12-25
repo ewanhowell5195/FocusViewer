@@ -1,5 +1,5 @@
 use crate::disk::Input;
-use crate::image::{self, Pixels, Source};
+use crate::image::{self, Coverage, Pixels, Share, Source};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytemuck::{NoUninit, cast_slice};
 use rayon::prelude::*;
@@ -732,8 +732,8 @@ impl File {
         Ok(Some(DracoMesh { mesh, ids: info.attributes }))
     }
 
-    pub fn image(&self, index: usize) -> Result<Pixels> {
-        if self.made.is_empty() { image::decode(&self.image_bytes(&self.document.images[index])?) } else { image::produce(&self.made, index) }
+    pub fn image(&self, index: usize, limit: Option<u32>, share: &Share) -> Result<(Pixels, Option<Coverage>)> {
+        if self.made.is_empty() { image::decode_within(&self.image_bytes(&self.document.images[index])?, limit, share) } else { image::produce_within(&self.made, index, limit, share) }
     }
 
     fn image_bytes(&self, image: &Image) -> Result<Bytes<'_>> {

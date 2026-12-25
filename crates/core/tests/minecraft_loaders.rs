@@ -25,7 +25,7 @@ fn open(folder: &Folder, extra: Value) -> Scene {
 
 fn thumbnail(folder: &Folder, extra: Value) -> Scene {
     let name = write(folder, extra);
-    Scene::open_thumbnail(&folder.path(&name)).unwrap()
+    Scene::open_thumbnail(&folder.path(&name), 256).unwrap()
 }
 
 fn write(folder: &Folder, extra: Value) -> String {
@@ -244,14 +244,14 @@ fn separate_transforms_show_their_base_and_a_different_model_in_the_inventory() 
         let scene = folder.open(&name);
         assert_eq!((scene.triangles, texel(&scene)), (2, [90, 90, 90, 255]), "{loader}");
         assert!(scene.problems.is_empty(), "{:?}", scene.problems);
-        let slot = Scene::open_thumbnail(&folder.path(&name)).unwrap();
+        let slot = Scene::open_thumbnail(&folder.path(&name), 256).unwrap();
         assert_eq!((texel(&slot), slot.gui), ([90, 90, 90, 120], Some(GuiLight::Front)), "{loader}");
         assert!((width(&slot) - 2.0).abs() < 1e-3, "the inventory model uses its own display: {}", width(&slot));
     }
     folder.write("assets/fvtest/blockstates/both.json", json!({ "variants": { "": { "model": "fvtest:item/both" } } }).to_string());
-    assert_eq!(texel(&Scene::open_thumbnail(&folder.path("assets/fvtest/blockstates/both.json")).unwrap()), [90, 90, 90, 255], "placed blocks use the base");
+    assert_eq!(texel(&Scene::open_thumbnail(&folder.path("assets/fvtest/blockstates/both.json"), 256).unwrap()), [90, 90, 90, 255], "placed blocks use the base");
     let name = save(&folder, "item/base", json!({ "loader": "neoforge:separate_transforms", "base": base, "perspectives": {} }));
-    let slot = Scene::open_thumbnail(&folder.path(&name)).unwrap();
+    let slot = Scene::open_thumbnail(&folder.path(&name), 256).unwrap();
     assert!((width(&slot) - 1.0).abs() < 1e-3, "without an inventory model the base is shown with its display: {}", width(&slot));
 }
 

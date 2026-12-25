@@ -24,7 +24,7 @@ fn pack(name: &str) -> Folder {
 }
 
 fn shoot(folder: &Folder, name: &str) -> Shot {
-    let mut scene = Scene::open_thumbnail(&folder.path(name)).unwrap();
+    let mut scene = Scene::open_thumbnail(&folder.path(name), 256).unwrap();
     Shot::new(SIZE, SIZE, thumbnail(&mut renderer(), &mut scene, SIZE).unwrap())
 }
 

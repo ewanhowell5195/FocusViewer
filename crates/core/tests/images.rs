@@ -1,6 +1,6 @@
 mod common;
 
-use focusviewer::image::{Feed, Pixels, Source, decode, encode_png, fit, produce};
+use focusviewer::image::{Budget, Coverage, Feed, Pixels, Source, decode, decode_within, encode_png, fit, produce};
 
 fn pixel(pixels: &Pixels, x: u32, y: u32) -> [u8; 4] {
     let at = ((y * pixels.width + x) * 4) as usize;
@@ -283,6 +283,36 @@ fn png_colour_types_expand_to_rgba() {
     assert_eq!(decode(&indexed).unwrap().rgba, [40, 50, 60, 255, 10, 20, 30, 0]);
     let checker = decode(&std::fs::read(common::models().join("checker.png")).unwrap()).unwrap();
     assert_eq!(checker.rgba.len(), (checker.width * checker.height * 4) as usize);
+}
+
+#[test]
+fn images_shrink_the_same_while_they_are_read() {
+    use png::{BitDepth, ColorType};
+    let noise = |count: usize| (0..count).map(|at| (at * at * 31 + at * 7) as u8).collect::<Vec<u8>>();
+    let mut files: Vec<(String, Vec<u8>)> = [(ColorType::Grayscale, 1), (ColorType::GrayscaleAlpha, 2), (ColorType::Rgb, 3), (ColorType::Rgba, 4)].into_iter().map(|(kind, channels)| (format!("{kind:?}"), encode(37, 23, kind, BitDepth::Eight, &noise(37 * 23 * channels), None))).collect();
+    files.extend(["checker.png", "c.jpg", "c.webp", "c.bmp"].map(|name| (name.to_string(), std::fs::read(common::models().join(name)).unwrap())));
+    for (name, bytes) in &files {
+        let whole = decode(bytes).unwrap();
+        for limit in [1, 2, 5, 8] {
+            let (small, coverage) = decode_within(bytes, Some(limit), &Budget::default().share()).unwrap();
+            let expected = whole.shrunk(limit);
+            let expected = expected.as_ref().unwrap_or(&whole);
+            assert_eq!((small.width, small.height), (expected.width, expected.height), "{name} to {limit}");
+            assert_eq!(small.rgba, expected.rgba, "{name} to {limit}");
+            assert_eq!(coverage.unwrap_or_else(|| small.coverage()), whole.coverage(), "{name} to {limit}");
+        }
+    }
+    let square = Pixels { width: 4, height: 2, rgba: [[0; 4], [200, 100, 50, 200], [8; 4], [8; 4], [40; 4], [40; 4], [16; 4], [16; 4]].concat() };
+    assert_eq!(square.shrunk(2).unwrap().rgba, [[70, 45, 32, 70], [12; 4]].concat());
+}
+
+#[test]
+fn coverage_tells_holes_from_soft_edges() {
+    let coverage = |alphas: &[u8]| Pixels { width: alphas.len() as u32, height: 1, rgba: alphas.iter().flat_map(|alpha| [0, 0, 0, *alpha]).collect() }.coverage();
+    assert_eq!(coverage(&[255; 32]), Coverage::Full);
+    assert_eq!(coverage(&[[255; 16], [0; 16]].concat()), Coverage::Cutout);
+    assert_eq!(coverage(&[&[255u8; 24][..], &[0; 7], &[128]].concat()), Coverage::SoftCutout);
+    assert_eq!(coverage(&[&[255u8; 24][..], &[128; 8]].concat()), Coverage::Partial);
 }
 
 #[test]

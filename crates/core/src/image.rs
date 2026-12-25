@@ -1,9 +1,13 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use glam::{Vec3, Vec4};
+use std::cell::Cell;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::sync::{Condvar, Mutex, PoisonError};
 
 pub const MAX_SIZE: u32 = 16384;
+const DECODING: usize = 128 << 20;
+const SOFT_EDGE: usize = 8;
 pub const IMAGES: [&str; 5] = ["png", "gif", "bmp", "webp", "tga"];
 
 pub enum Source {
@@ -32,15 +36,188 @@ impl Pixels {
         let rows = self.rgba.chunks_exact(self.width as usize * 4).skip(top as usize).take(height as usize);
         Self { width, height, rgba: rows.flat_map(|row| &row[left as usize * 4..(left + width) as usize * 4]).copied().collect() }
     }
+
+    pub fn coverage(&self) -> Coverage {
+        let mut seen = Seen::default();
+        seen.add(self.rgba.iter().skip(3).step_by(4).copied());
+        seen.coverage()
+    }
+
+    pub fn shrunk(&self, limit: u32) -> Option<Self> {
+        Shrinker::new(self.width, self.height, limit).map(|shrinker| shrinker.all(&self.rgba, self.width, 4).0)
+    }
+
+    fn within(self, limit: Option<u32>) -> (Self, Option<Coverage>) {
+        match limit.and_then(|limit| Shrinker::new(self.width, self.height, limit)) {
+            Some(shrinker) => {
+                let (pixels, coverage) = shrinker.all(&self.rgba, self.width, 4);
+                (pixels, Some(coverage))
+            }
+            None => (self, None),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Coverage {
+    Full,
+    Cutout,
+    SoftCutout,
+    Partial,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    total: usize,
+    holes: usize,
+    soft: usize,
+}
+
+impl Seen {
+    fn add(&mut self, alphas: impl Iterator<Item = u8>) {
+        for alpha in alphas {
+            self.total += 1;
+            self.holes += (alpha == 0) as usize;
+            self.soft += (alpha > 0 && alpha < 255) as usize;
+        }
+    }
+
+    fn coverage(self) -> Coverage {
+        match (self.holes, self.soft) {
+            (0, 0) => Coverage::Full,
+            (_, 0) => Coverage::Cutout,
+            (1.., soft) if soft < self.total / SOFT_EDGE => Coverage::SoftCutout,
+            _ => Coverage::Partial,
+        }
+    }
+}
+
+struct Shrinker {
+    step: [u32; 2],
+    width: u32,
+    height: u32,
+    totals: Vec<[u32; 4]>,
+    rows: u32,
+    rgba: Vec<u8>,
+    seen: Seen,
+}
+
+impl Shrinker {
+    fn new(width: u32, height: u32, limit: u32) -> Option<Self> {
+        if width <= limit && height <= limit {
+            return None;
+        }
+        let step = width.max(height).div_ceil(limit);
+        let (small, low) = ((width / step).max(1), (height / step).max(1));
+        Some(Self { step: [width / small, height / low], width: small, height: low, totals: vec![[0; 4]; small as usize], rows: 0, rgba: Vec::with_capacity((small * low * 4) as usize), seen: Seen::default() })
+    }
+
+    fn texels<const N: usize>(&mut self, row: &[u8], texel: impl Fn([u8; N]) -> [u8; 4]) {
+        self.seen.add(row.as_chunks::<N>().0.iter().map(|values| texel(*values)[3]));
+        for (total, texels) in self.totals.iter_mut().zip(row.chunks_exact(N * self.step[0] as usize)) {
+            for values in texels.as_chunks::<N>().0 {
+                let texel = texel(*values);
+                (0..4).for_each(|c| total[c] += texel[c] as u32);
+            }
+        }
+    }
+
+    fn add(&mut self, row: &[u8], channels: usize) {
+        match channels {
+            1 => self.texels(row, |[v]| [v, v, v, 255]),
+            2 => self.texels(row, |[v, a]| [v, v, v, a]),
+            3 => self.texels(row, |[r, g, b]| [r, g, b, 255]),
+            _ => self.texels(row, |texel: [u8; 4]| texel),
+        }
+        self.rows += 1;
+        if self.rows == self.step[1] {
+            if self.rgba.len() < (self.width * self.height * 4) as usize {
+                let area = self.step[0] * self.step[1];
+                self.rgba.extend(self.totals.iter().flat_map(|total| total.map(|sum| (sum / area) as u8)));
+            }
+            self.totals.fill([0; 4]);
+            self.rows = 0;
+        }
+    }
+
+    fn all(mut self, data: &[u8], width: u32, channels: usize) -> (Pixels, Coverage) {
+        data.chunks_exact(width as usize * channels).for_each(|row| self.add(row, channels));
+        self.done()
+    }
+
+    fn done(self) -> (Pixels, Coverage) {
+        (Pixels { width: self.width, height: self.height, rgba: self.rgba }, self.seen.coverage())
+    }
+}
+
+#[derive(Default)]
+pub struct Budget {
+    used: Mutex<usize>,
+    freed: Condvar,
+}
+
+pub struct Share<'a> {
+    budget: &'a Budget,
+    held: Cell<usize>,
+}
+
+impl Budget {
+    pub fn share(&self) -> Share<'_> {
+        Share { budget: self, held: Cell::new(0) }
+    }
+}
+
+impl Share<'_> {
+    fn take(&self, bytes: usize) {
+        let mut used = self.budget.used.lock().unwrap_or_else(PoisonError::into_inner);
+        while self.held.get() == 0 && *used > 0 && *used + bytes > DECODING {
+            used = self.budget.freed.wait(used).unwrap_or_else(PoisonError::into_inner);
+        }
+        *used += bytes;
+        self.held.set(self.held.get() + bytes);
+    }
+}
+
+impl Drop for Share<'_> {
+    fn drop(&mut self) {
+        *self.budget.used.lock().unwrap_or_else(PoisonError::into_inner) -= self.held.get();
+        self.budget.freed.notify_all();
+    }
+}
+
+fn widen<const N: usize>(rgba: &mut [u8], texel: impl Fn([u8; N]) -> [u8; 4]) {
+    let count = rgba.len() / 4;
+    let start = rgba.len() - count * N;
+    for at in 0..count {
+        let from = start + at * N;
+        let values = std::array::from_fn(|c| rgba[from + c]);
+        rgba[at * 4..at * 4 + 4].copy_from_slice(&texel(values));
+    }
 }
 
 pub(crate) fn expand(channels: usize, data: &[u8]) -> Vec<u8> {
+    let count = data.len() / channels;
+    let mut rgba = vec![0; count * 4];
+    rgba[count * (4 - channels)..].copy_from_slice(data);
+    fill_in(&mut rgba, channels);
+    rgba
+}
+
+fn fill_in(rgba: &mut [u8], channels: usize) {
     match channels {
-        1 => data.iter().flat_map(|v| [*v, *v, *v, 255]).collect(),
-        2 => data.as_chunks::<2>().0.iter().flat_map(|[v, a]| [*v, *v, *v, *a]).collect(),
-        3 => data.as_chunks::<3>().0.iter().flat_map(|[r, g, b]| [*r, *g, *b, 255]).collect(),
-        _ => data.to_vec(),
+        1 => widen(rgba, |[v]| [v, v, v, 255]),
+        2 => widen(rgba, |[v, a]| [v, v, v, a]),
+        3 => widen(rgba, |[r, g, b]| [r, g, b, 255]),
+        _ => {}
     }
+}
+
+fn unpack(width: u32, height: u32, channels: usize, read: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Vec<u8>> {
+    let count = width as usize * height as usize;
+    let mut rgba = vec![0; count * 4];
+    read(&mut rgba[count * (4 - channels)..])?;
+    fill_in(&mut rgba, channels);
+    Ok(rgba)
 }
 
 pub(crate) fn check(width: u32, height: u32) -> Result<()> {
@@ -59,32 +236,62 @@ pub(crate) fn png_reader<R: std::io::BufRead + std::io::Seek>(source: R) -> Resu
     Ok(reader)
 }
 
-fn png(data: &[u8]) -> Result<Pixels> {
+fn png(data: &[u8], limit: Option<u32>, share: &Share) -> Result<(Pixels, Option<Coverage>)> {
     let mut reader = png_reader(Cursor::new(data))?;
     let (width, height) = (reader.info().width, reader.info().height);
-    let mut data = vec![0; reader.output_buffer_size().context("the image is too large")?];
-    let frame = reader.next_frame(&mut data)?;
-    data.truncate(frame.buffer_size());
     let channels = reader.output_color_type().0.samples();
-    Ok(Pixels { width, height, rgba: if channels == 4 { data } else { expand(channels, &data) } })
+    if !reader.info().interlaced
+        && let Some(mut shrinker) = limit.and_then(|limit| Shrinker::new(width, height, limit))
+    {
+        while let Some(row) = reader.next_row()? {
+            shrinker.add(row.data(), channels);
+        }
+        let (pixels, coverage) = shrinker.done();
+        return Ok((pixels, Some(coverage)));
+    }
+    share.take(width as usize * height as usize * 4);
+    let rgba = unpack(width, height, channels, |out| Ok(reader.next_frame(out).map(drop)?))?;
+    Ok((Pixels { width, height, rgba }, None))
 }
 
-fn jpeg(data: &[u8]) -> Result<Pixels> {
+fn jpeg(data: &[u8], limit: Option<u32>, share: &Share) -> Result<(Pixels, Option<Coverage>)> {
     use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA).set_max_width(MAX_SIZE as usize).set_max_height(MAX_SIZE as usize);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
-    let rgba = decoder.decode().map_err(|error| anyhow!("{error:?}"))?;
+    decoder.decode_headers().map_err(|error| anyhow!("{error:?}"))?;
     let info = decoder.info().context("the image has no size")?;
-    Ok(Pixels { width: info.width as u32, height: info.height as u32, rgba })
+    let (width, height) = (info.width as u32, info.height as u32);
+    let shrinker = limit.and_then(|limit| Shrinker::new(width, height, limit));
+    let channels = if shrinker.is_some() { 3 } else { 4 };
+    if channels == 3 {
+        decoder.set_options(options.jpeg_set_out_colorspace(ColorSpace::RGB));
+    }
+    share.take(width as usize * height as usize * channels);
+    let data = decoder.decode().map_err(|error| anyhow!("{error:?}"))?;
+    Ok(match shrinker {
+        Some(shrinker) => {
+            let (pixels, coverage) = shrinker.all(&data, width, channels);
+            (pixels, Some(coverage))
+        }
+        None => (Pixels { width, height, rgba: data }, None),
+    })
 }
 
-fn webp(data: &[u8]) -> Result<Pixels> {
+fn webp(data: &[u8], limit: Option<u32>, share: &Share) -> Result<(Pixels, Option<Coverage>)> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(data))?;
     let (width, height) = decoder.dimensions();
     check(width, height)?;
-    let mut pixels = vec![0; decoder.output_buffer_size().context("the image is too large")?];
-    decoder.read_image(&mut pixels)?;
-    Ok(Pixels { width, height, rgba: if decoder.has_alpha() { pixels } else { expand(3, &pixels) } })
+    let channels = if decoder.has_alpha() { 4 } else { 3 };
+    if let Some(shrinker) = limit.and_then(|limit| Shrinker::new(width, height, limit)) {
+        let mut pixels = vec![0; decoder.output_buffer_size().context("the image is too large")?];
+        share.take(pixels.len());
+        decoder.read_image(&mut pixels)?;
+        let (pixels, coverage) = shrinker.all(&pixels, width, channels);
+        return Ok((pixels, Some(coverage)));
+    }
+    share.take(width as usize * height as usize * 4);
+    let rgba = unpack(width, height, channels, |out| Ok(decoder.read_image(out)?))?;
+    Ok((Pixels { width, height, rgba }, None))
 }
 
 fn basis(data: &[u8]) -> Result<Pixels> {
@@ -250,62 +457,78 @@ fn bump(source: Pixels) -> Pixels {
 }
 
 pub fn produce(sources: &[Source], index: usize) -> Result<Pixels> {
+    produce_within(sources, index, None, &Budget::default().share()).map(|(pixels, _)| pixels)
+}
+
+pub fn produce_within(sources: &[Source], index: usize, limit: Option<u32>, share: &Share) -> Result<(Pixels, Option<Coverage>)> {
     match &sources[index] {
-        Source::Bytes(data) => decode(data),
-        Source::File(path) => decode(&std::fs::read(path)?).with_context(|| format!("\"{}\"", path.file_name().unwrap_or_default().to_string_lossy())),
+        Source::Bytes(data) => decode_within(data, limit, share),
+        Source::File(path) => decode_within(&std::fs::read(path)?, limit, share).with_context(|| format!("\"{}\"", path.file_name().unwrap_or_default().to_string_lossy())),
         Source::Missing(name) => Err(anyhow!("\"{name}\" could not be found")),
-        Source::Bump(image) => produce(sources, *image).map(bump),
-        Source::Mix(feeds) => {
-            let mut opened: Vec<(usize, Pixels)> = Vec::new();
-            for feed in feeds {
-                if let Feed::From { image, .. } | Feed::Opacity(image) = feed
-                    && opened.iter().all(|(known, _)| known != image)
-                {
-                    opened.push((*image, produce(sources, *image)?));
-                }
-            }
-            let width = opened.iter().map(|(_, pixels)| pixels.width).max().unwrap_or(1);
-            let height = opened.iter().map(|(_, pixels)| pixels.height).max().unwrap_or(1);
-            let mut rgba = vec![0u8; width as usize * height as usize * 4];
-            for (slot, feed) in feeds.iter().enumerate() {
-                let (image, channel, invert) = match *feed {
-                    Feed::Value(value) => {
-                        rgba.iter_mut().skip(slot).step_by(4).for_each(|out| *out = value);
-                        continue;
-                    }
-                    Feed::From { image, channel, invert } => (image, channel, invert),
-                    Feed::Opacity(image) => (image, 4, false),
-                };
-                let from = &opened.iter().find(|(known, _)| *known == image).context("an image is missing")?.1;
-                let channel = if channel < 4 { channel } else if from.rgba.iter().skip(3).step_by(4).any(|alpha| *alpha < 255) { 3 } else { 0 };
-                for y in 0..height as usize {
-                    let row = y * from.height as usize / height as usize * from.width as usize;
-                    for x in 0..width as usize {
-                        let value = from.rgba[(row + x * from.width as usize / width as usize) * 4 + channel];
-                        rgba[(y * width as usize + x) * 4 + slot] = if invert { 255 - value } else { value };
-                    }
-                }
-            }
-            Ok(Pixels { width, height, rgba })
-        }
+        Source::Bump(image) => Ok(bump(produce_within(sources, *image, None, share)?.0).within(limit)),
+        Source::Mix(feeds) => mix(sources, feeds, share).map(|pixels| pixels.within(limit)),
     }
 }
 
+fn mix(sources: &[Source], feeds: &[Feed; 4], share: &Share) -> Result<Pixels> {
+    let mut opened: Vec<(usize, Pixels)> = Vec::new();
+    for feed in feeds {
+        if let Feed::From { image, .. } | Feed::Opacity(image) = feed
+            && opened.iter().all(|(known, _)| known != image)
+        {
+            opened.push((*image, produce_within(sources, *image, None, share)?.0));
+        }
+    }
+    let width = opened.iter().map(|(_, pixels)| pixels.width).max().unwrap_or(1);
+    let height = opened.iter().map(|(_, pixels)| pixels.height).max().unwrap_or(1);
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    for (slot, feed) in feeds.iter().enumerate() {
+        let (image, channel, invert) = match *feed {
+            Feed::Value(value) => {
+                rgba.iter_mut().skip(slot).step_by(4).for_each(|out| *out = value);
+                continue;
+            }
+            Feed::From { image, channel, invert } => (image, channel, invert),
+            Feed::Opacity(image) => (image, 4, false),
+        };
+        let from = &opened.iter().find(|(known, _)| *known == image).context("an image is missing")?.1;
+        let channel = if channel < 4 { channel } else if from.rgba.iter().skip(3).step_by(4).any(|alpha| *alpha < 255) { 3 } else { 0 };
+        for y in 0..height as usize {
+            let row = y * from.height as usize / height as usize * from.width as usize;
+            for x in 0..width as usize {
+                let value = from.rgba[(row + x * from.width as usize / width as usize) * 4 + channel];
+                rgba[(y * width as usize + x) * 4 + slot] = if invert { 255 - value } else { value };
+            }
+        }
+    }
+    Ok(Pixels { width, height, rgba })
+}
+
 pub fn decode(data: &[u8]) -> Result<Pixels> {
-    let pixels = match data {
-        [0x89, b'P', b'N', b'G', ..] => png(data)?,
-        [0xff, 0xd8, ..] => jpeg(data)?,
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => webp(data)?,
-        [0xab, b'K', b'T', b'X', ..] | [b's', b'B', ..] => basis(data)?,
-        [b'D', b'D', b'S', b' ', ..] => dds(data)?,
-        [b'8', b'B', b'P', b'S', ..] => psd(data)?,
-        [b'B', b'M', ..] => other(data, image::ImageFormat::Bmp)?,
-        [b'G', b'I', b'F', b'8', ..] => other(data, image::ImageFormat::Gif)?,
-        [b'I', b'I', b'*', 0, ..] | [b'M', b'M', 0, b'*', ..] => other(data, image::ImageFormat::Tiff)?,
-        _ => other(data, image::ImageFormat::Tga).map_err(|_| anyhow!("the image format is not known"))?,
+    decode_within(data, None, &Budget::default().share()).map(|(pixels, _)| pixels)
+}
+
+pub fn decode_within(data: &[u8], limit: Option<u32>, share: &Share) -> Result<(Pixels, Option<Coverage>)> {
+    let (pixels, coverage) = match data {
+        [0x89, b'P', b'N', b'G', ..] => png(data, limit, share)?,
+        [0xff, 0xd8, ..] => jpeg(data, limit, share)?,
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => webp(data, limit, share)?,
+        _ => {
+            share.take(data.len() * 4);
+            let pixels = match data {
+                [0xab, b'K', b'T', b'X', ..] | [b's', b'B', ..] => basis(data)?,
+                [b'D', b'D', b'S', b' ', ..] => dds(data)?,
+                [b'8', b'B', b'P', b'S', ..] => psd(data)?,
+                [b'B', b'M', ..] => other(data, image::ImageFormat::Bmp)?,
+                [b'G', b'I', b'F', b'8', ..] => other(data, image::ImageFormat::Gif)?,
+                [b'I', b'I', b'*', 0, ..] | [b'M', b'M', 0, b'*', ..] => other(data, image::ImageFormat::Tiff)?,
+                _ => other(data, image::ImageFormat::Tga).map_err(|_| anyhow!("the image format is not known"))?,
+            };
+            (pixels, None)
+        }
     };
     ensure!(pixels.rgba.len() == pixels.width as usize * pixels.height as usize * 4, "the image data is the wrong size");
-    Ok(pixels)
+    Ok(if coverage.is_some() { (pixels, coverage) } else { pixels.within(limit) })
 }
 
 fn shares(from: u32, to: u32) -> Vec<(usize, Vec<f32>)> {

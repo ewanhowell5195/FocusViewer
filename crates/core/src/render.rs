@@ -155,7 +155,7 @@ impl Quality {
             100_001..=1_000_000 => 16,
             _ => 8,
         };
-        Self { directions, shadow_size: 256, texture_limit: (size * 4).next_power_of_two().max(1024) }
+        Self { directions, shadow_size: 256, texture_limit: texture_limit(size) }
     }
 }
 
@@ -372,31 +372,6 @@ fn halton(index: u32, base: u32) -> f32 {
     result
 }
 
-fn shrink(pixels: &Pixels, limit: u32) -> Option<Pixels> {
-    if pixels.width <= limit && pixels.height <= limit {
-        return None;
-    }
-    let step = pixels.width.max(pixels.height).div_ceil(limit);
-    let (width, height) = ((pixels.width / step).max(1), (pixels.height / step).max(1));
-    let (step_x, step_y) = (pixels.width / width, pixels.height / height);
-    let mut rgba = vec![0u8; (width * height * 4) as usize];
-    rgba.par_chunks_mut(width as usize * 4).enumerate().for_each(|(y, row)| {
-        for (x, out) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let mut total = [0u32; 4];
-            for v in 0..step_y {
-                let start = (((y as u32 * step_y + v) * pixels.width + x as u32 * step_x) * 4) as usize;
-                for texel in pixels.rgba[start..start + step_x as usize * 4].as_chunks::<4>().0 {
-                    for c in 0..4 {
-                        total[c] += texel[c] as u32;
-                    }
-                }
-            }
-            *out = total.map(|sum| (sum / (step_x * step_y)) as u8);
-        }
-    });
-    Some(Pixels { width, height, rgba })
-}
-
 fn light_rows() -> [LightRow; studio::LIGHTS] {
     let table: Vec<f32> = studio::TABLE.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes)).collect();
     let mut lights = [LightRow::default(); studio::LIGHTS];
@@ -457,48 +432,49 @@ impl Canvas {
     }
 }
 
-fn upload_texture(gpu: &Gpu, pixels: &Pixels, srgb: bool) -> Result<(ID3D11Texture2D, ID3D11Texture2D, ID3D11ShaderResourceView)> {
+pub fn texture_limit(size: u32) -> u32 {
+    (size * 4).next_power_of_two().max(1024)
+}
+
+pub fn upload_texture(device: &ID3D11Device, pixels: &Pixels, srgb: bool) -> Result<ID3D11ShaderResourceView> {
+    let levels = 32 - pixels.width.max(pixels.height).leading_zeros();
     let desc = D3D11_TEXTURE2D_DESC {
         Width: pixels.width,
         Height: pixels.height,
-        MipLevels: 1,
+        MipLevels: levels,
         ArraySize: 1,
         Format: if srgb { DXGI_FORMAT_R8G8B8A8_UNORM_SRGB } else { DXGI_FORMAT_R8G8B8A8_UNORM },
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_IMMUTABLE,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+        MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
         ..Default::default()
     };
-    let data = D3D11_SUBRESOURCE_DATA { pSysMem: pixels.rgba.as_ptr() as *const c_void, SysMemPitch: pixels.width * 4, SysMemSlicePitch: 0 };
-    let source = gpu.texture(&desc, Some(&[data]))?;
-    let texture = gpu.texture(&D3D11_TEXTURE2D_DESC { MipLevels: 0, Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32, MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32, ..desc }, None)?;
-    let view = gpu.view(&texture.cast()?, None)?;
-    Ok((source, texture, view))
+    // every level needs data, and GenerateMips replaces all but the first
+    let data = vec![D3D11_SUBRESOURCE_DATA { pSysMem: pixels.rgba.as_ptr() as *const c_void, SysMemPitch: pixels.width * 4, SysMemSlicePitch: 0 }; levels as usize];
+    let (mut texture, mut view) = (None, None);
+    unsafe {
+        device.CreateTexture2D(&desc, Some(data.as_ptr()), Some(&mut texture))?;
+        device.CreateShaderResourceView(&made(texture)?, None, Some(&mut view))?;
+    }
+    made(view)
 }
 
-fn texture_views(gpu: &Gpu, scene: &Scene, limit: u32) -> Result<Vec<Option<ID3D11ShaderResourceView>>> {
-    let textures = scene
-        .textures
-        .par_iter()
-        .map(|texture| {
-            let Some(pixels) = &scene.images[texture.image] else { return Ok(None) };
-            let small = if texture.sampling.nearest { None } else { shrink(pixels, limit) };
-            upload_texture(gpu, small.as_ref().unwrap_or(pixels), texture.srgb).map(Some)
-        })
-        .collect::<Result<Vec<_>>>()
-        .context("the model's textures do not fit on the graphics card")?;
-    Ok(textures
-        .into_iter()
-        .map(|made| {
-            made.map(|(source, texture, view)| {
-                unsafe {
-                    gpu.context.CopySubresourceRegion(&texture, 0, 0, 0, 0, &source, 0, None);
-                    gpu.context.GenerateMips(&view);
-                }
-                view
-            })
-        })
-        .collect())
+fn texture_views(gpu: &Gpu, scene: &mut Scene, limit: u32) -> Result<Vec<Option<ID3D11ShaderResourceView>>> {
+    let mut views = std::mem::take(&mut scene.views);
+    for (texture, view) in scene.textures.iter().zip(&mut views) {
+        if view.is_none()
+            && let Some(pixels) = &scene.images[texture.image]
+        {
+            let small = if texture.sampling.nearest { None } else { pixels.shrunk(limit) };
+            *view = Some(upload_texture(&gpu.device, small.as_ref().unwrap_or(pixels), texture.srgb).context("the model's textures do not fit on the graphics card")?);
+        }
+        if let Some(view) = view {
+            unsafe { gpu.context.GenerateMips(&*view) };
+        }
+    }
+    scene.images = Vec::new();
+    Ok(views)
 }
 
 fn surfaces(gpu: &Gpu, scene: &Scene, views: &[Option<ID3D11ShaderResourceView>]) -> Result<Vec<Surface>> {
@@ -1674,8 +1650,8 @@ mod tests {
     #[test]
     fn large_textures_are_averaged_down_to_the_limit() {
         let pixels = Pixels { width: 4, height: 2, rgba: (0..32).map(|i| i as u8 * 8).collect() };
-        assert!(shrink(&pixels, 4).is_none());
-        let small = shrink(&pixels, 2).unwrap();
+        assert!(pixels.shrunk(4).is_none());
+        let small = pixels.shrunk(2).unwrap();
         assert_eq!((small.width, small.height), (2, 1));
         let average = |texels: [usize; 4], channel: usize| (texels.iter().map(|texel| pixels.rgba[texel * 4 + channel] as u32).sum::<u32>() / 4) as u8;
         assert_eq!(small.rgba[..4], [0, 1, 2, 3].map(|c| average([0, 1, 4, 5], c)));

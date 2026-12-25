@@ -262,7 +262,7 @@ fn json_that_is_not_a_model_fails() {
 }
 
 fn thumbnail(folder: &Folder, name: &str) -> Scene {
-    Scene::open_thumbnail(&folder.path(name)).unwrap_or_else(|error| panic!("{name}: {error:#}"))
+    Scene::open_thumbnail(&folder.path(name), 256).unwrap_or_else(|error| panic!("{name}: {error:#}"))
 }
 
 fn plane(from: [f32; 3], to: [f32; 3], angle: f32) -> Value {

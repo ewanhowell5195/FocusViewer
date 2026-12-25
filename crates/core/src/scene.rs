@@ -2,7 +2,8 @@ use crate::disk::Input;
 use crate::formats;
 use crate::geometry::{Geometry, Indices, Kind, SkinVertex, Span, pack, unpack};
 use crate::gltf::{self, DracoMesh, File, GuiLight, Primitive, TextureInfo};
-use crate::image::Pixels;
+use crate::image::{Budget, Coverage, Pixels};
+use crate::render::{texture_limit, upload_texture};
 use crate::rig::{Pose, Rig};
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
@@ -10,6 +11,8 @@ use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11ShaderResourceView};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Topology {
@@ -71,7 +74,6 @@ pub const NORMAL: usize = 2;
 pub const OCCLUSION: usize = 3;
 pub const EMISSIVE: usize = 4;
 
-const SOFT_EDGE: usize = 8;
 pub const UNSURE_ALPHA: &str = "UNSURE";
 pub const SHADE: &str = "_SHADE";
 const GROUND_THICKNESS: f32 = 0.005;
@@ -123,6 +125,19 @@ pub struct Texture {
     pub sampling: Sampling,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Load<'a> {
+    pub thumbnail: Option<u32>,
+    pub swatches: bool,
+    pub device: Option<&'a (dyn Fn() -> Option<ID3D11Device> + Sync)>,
+}
+
+struct Loaded {
+    pixels: Option<Pixels>,
+    coverage: Option<Coverage>,
+    views: Vec<(usize, ID3D11ShaderResourceView)>,
+}
+
 pub struct Scene {
     pub pieces: Vec<Geometry>,
     pub vertices: usize,
@@ -133,6 +148,7 @@ pub struct Scene {
     pub names: Vec<String>,
     pub textures: Vec<Texture>,
     pub images: Vec<Option<Pixels>>,
+    pub views: Vec<Option<ID3D11ShaderResourceView>>,
     pub rig: Rig,
     pub outline: Vec<Vec3>,
     pub low: Vec3,
@@ -706,46 +722,20 @@ fn load_material(source: &gltf::Material, textures: &mut Textures) -> Result<Mat
     Ok(material)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Coverage {
-    Full,
-    Cutout,
-    SoftCutout,
-    Partial,
+fn unsettled(material: &Material) -> bool {
+    material.transmission <= 0.0 && material.alpha == Alpha::Blend && material.base[3] >= 1.0
 }
 
-fn coverage(pixels: &Pixels) -> Coverage {
-    let (mut holes, mut soft) = (0usize, 0usize);
-    for pixel in pixels.rgba.as_chunks::<4>().0 {
-        match pixel[3] {
-            255 => {}
-            0 => holes += 1,
-            _ => soft += 1,
-        }
-    }
-    match (holes, soft) {
-        (0, 0) => Coverage::Full,
-        (_, 0) => Coverage::Cutout,
-        _ if holes > 0 && soft < pixels.rgba.len() / 4 / SOFT_EDGE => Coverage::SoftCutout,
-        _ => Coverage::Partial,
-    }
-}
-
-fn settle_alpha(scene: &mut Scene, see_through: &[bool]) {
-    let mut known: HashMap<usize, Coverage> = HashMap::new();
+fn settle_alpha(scene: &mut Scene, see_through: &[bool], coverages: &[Option<Coverage>]) {
     for (material, see_through) in scene.materials.iter_mut().zip(see_through) {
         if material.transmission > 0.0 {
             material.alpha = Alpha::Blend;
             continue;
         }
-        if material.alpha != Alpha::Blend || *see_through || material.base[3] < 1.0 {
+        if !unsettled(material) || *see_through {
             continue;
         }
-        let image = material.textures[BASE].map(|slot| scene.textures[slot.texture].image);
-        let coverage = match image.and_then(|image| scene.images[image].as_ref().map(|pixels| (image, pixels))) {
-            Some((image, pixels)) => *known.entry(image).or_insert_with(|| coverage(pixels)),
-            None => Coverage::Full,
-        };
+        let coverage = material.textures[BASE].and_then(|slot| coverages[scene.textures[slot.texture].image]).unwrap_or(Coverage::Full);
         match coverage {
             Coverage::Full => material.alpha = Alpha::Opaque,
             Coverage::Cutout => {
@@ -861,33 +851,29 @@ fn open_file(path: &Path) -> Result<Input> {
 
 impl Scene {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::load(open_file(path)?, Some(path), false, false)
+        Self::open_as(path, Load::default())
+    }
+
+    pub fn open_as(path: &Path, load: Load) -> Result<Self> {
+        Self::load(open_file(path)?, Some(path), load)
     }
 
     pub fn parse(bytes: Vec<u8>, path: Option<&Path>) -> Result<Self> {
-        Self::load(Input::Memory(bytes), path, false, false)
+        Self::load(Input::Memory(bytes), path, Load::default())
     }
 
     pub fn open_swatches(path: &Path) -> Result<Self> {
-        Self::load(open_file(path)?, Some(path), false, true)
+        Self::open_as(path, Load { swatches: true, ..Default::default() })
     }
 
-    pub fn parse_swatches(bytes: Vec<u8>, path: Option<&Path>) -> Result<Self> {
-        Self::load(Input::Memory(bytes), path, false, true)
+    pub fn open_thumbnail(path: &Path, size: u32) -> Result<Self> {
+        Self::open_as(path, Load { thumbnail: Some(size), ..Default::default() })
     }
 
-    pub fn open_thumbnail(path: &Path) -> Result<Self> {
-        Self::load(open_file(path)?, Some(path), true, false)
-    }
-
-    pub fn parse_thumbnail(bytes: Vec<u8>, path: Option<&Path>) -> Result<Self> {
-        Self::load(Input::Memory(bytes), path, true, false)
-    }
-
-    pub fn load(input: Input, path: Option<&Path>, thumbnail: bool, swatches: bool) -> Result<Self> {
+    pub fn load(input: Input, path: Option<&Path>, load: Load) -> Result<Self> {
         crate::disk::take();
         let mut file = formats::read(input, path)?;
-        let gui = file.gui.filter(|_| thumbnail).map(|(scene, light)| {
+        let gui = file.gui.filter(|_| load.thumbnail.is_some()).map(|(scene, light)| {
             file.document.scene = Some(scene);
             light
         });
@@ -902,27 +888,34 @@ impl Scene {
         let textures = textures.list;
 
         let needs: Vec<Needs> = materials.iter().map(Needs::of).collect();
-        let (pieces, images) = rayon::join(|| Self::load_pieces(&file, &rig, &needs), || Self::load_images(&file, &textures));
+        let (pieces, images) = rayon::join(|| Self::load_pieces(&file, &rig, &needs), || Self::load_images(&file, &textures, &materials, &load));
         let mut pieces = pieces?;
         file.release();
-        let images: Vec<Option<Pixels>> = images
-            .into_iter()
-            .enumerate()
-            .map(|(index, image)| match image {
-                Some(Ok(pixels)) => Some(pixels),
+        let mut views: Vec<Option<ID3D11ShaderResourceView>> = textures.iter().map(|_| None).collect();
+        let mut coverages = vec![None; images.len()];
+        let mut present = vec![false; images.len()];
+        let mut pictures = Vec::new();
+        for (index, image) in images.into_iter().enumerate() {
+            pictures.push(match image {
+                Some(Ok(loaded)) => {
+                    present[index] = true;
+                    coverages[index] = loaded.coverage;
+                    loaded.views.into_iter().for_each(|(texture, view)| views[texture] = Some(view));
+                    loaded.pixels
+                }
                 Some(Err(error)) => {
                     problems.push(format!("Texture {} is missing: {error:#}", index + 1));
                     None
                 }
                 None => None,
-            })
-            .collect();
+            });
+        }
         for slot in materials.iter_mut().flat_map(|material| &mut material.textures) {
-            *slot = slot.filter(|slot| images[textures[slot.texture].image].is_some());
+            *slot = slot.filter(|slot| present[textures[slot.texture].image]);
         }
         ensure!(pieces.iter().any(|piece| !piece.geometry.indices.is_empty()), "the model has nothing in it to show");
         let mut names: Vec<String> = (0..materials.len()).map(|material| material_name(&file, material, materials.len() - 1)).collect();
-        if swatches && file.swatches.is_empty() {
+        if load.swatches && file.swatches.is_empty() {
             (materials, pieces, file.swatches) = swatch_pieces(&file, materials, &pieces);
             names = file.swatches.clone();
         }
@@ -946,8 +939,8 @@ impl Scene {
                 floor = Some(floor.map_or(under.y, |floor: f32| floor.min(under.y)));
             }
         }
-        let mut scene = Scene { pieces: Vec::new(), vertices: 0, index_bytes: 0, batches: Vec::new(), morphs: Vec::new(), materials, names, textures, images, rig, outline: outline(&pieces), low, high, mass: mass(&pieces, low, high), floor: floor.unwrap_or(low.y), triangles: 0, problems, swatches: std::mem::take(&mut file.swatches), files, gui };
-        settle_alpha(&mut scene, &see_through);
+        let mut scene = Scene { pieces: Vec::new(), vertices: 0, index_bytes: 0, batches: Vec::new(), morphs: Vec::new(), materials, names, textures, images: pictures, views, rig, outline: outline(&pieces), low, high, mass: mass(&pieces, low, high), floor: floor.unwrap_or(low.y), triangles: 0, problems, swatches: std::mem::take(&mut file.swatches), files, gui };
+        settle_alpha(&mut scene, &see_through, &coverages);
         pieces.retain(|piece| !piece.geometry.indices.is_empty());
         pieces.sort_by_key(|piece| (scene.materials[piece.material].alpha, piece.motion, piece.mirrored, piece.material, piece.topology, piece.grounded));
         scene.join(pieces)?;
@@ -957,6 +950,7 @@ impl Scene {
     pub fn unload(&mut self) {
         self.pieces = Vec::new();
         self.images = Vec::new();
+        self.views = Vec::new();
     }
 
     fn load_pieces(file: &File, rig: &Rig, needs: &[Needs]) -> Result<Vec<Piece>> {
@@ -978,10 +972,35 @@ impl Scene {
         Ok(pieces.into_iter().map(|(_, piece)| piece).collect())
     }
 
-    fn load_images(file: &File, textures: &[Texture]) -> Vec<Option<Result<Pixels>>> {
-        let mut used = vec![false; file.document.images.len()];
-        textures.iter().for_each(|texture| used[texture.image] = true);
-        used.into_par_iter().enumerate().map(|(index, used)| used.then(|| file.image(index))).collect()
+    fn load_images(file: &File, textures: &[Texture], materials: &[Material], load: &Load) -> Vec<Option<Result<Loaded>>> {
+        let mut uses = vec![Vec::new(); file.document.images.len()];
+        for (index, texture) in textures.iter().enumerate() {
+            uses[texture.image].push((index, texture));
+        }
+        let mut unsure = vec![false; uses.len()];
+        materials.iter().filter(|material| unsettled(material)).filter_map(|material| material.textures[BASE]).for_each(|slot| unsure[textures[slot.texture].image] = true);
+        let budget = Budget::default();
+        let one = |index: usize| -> Result<Loaded> {
+            let share = budget.share();
+            let limit = load.thumbnail.map(texture_limit).filter(|_| uses[index].iter().all(|(_, texture)| !texture.sampling.nearest));
+            let (pixels, coverage) = file.image(index, limit, &share)?;
+            let coverage = coverage.or_else(|| unsure[index].then(|| pixels.coverage()));
+            let views = load.device.and_then(|device| device()).and_then(|device| uses[index].iter().map(|(texture, used)| Ok((*texture, upload_texture(&device, &pixels, used.srgb)?))).collect::<Result<Vec<_>>>().ok());
+            let pixels = if views.is_some() { None } else { Some(pixels) };
+            Ok(Loaded { pixels, coverage, views: views.unwrap_or_default() })
+        };
+        let used: Vec<usize> = (0..uses.len()).filter(|index| !uses[*index].is_empty()).collect();
+        let next = AtomicUsize::new(0);
+        let work = || std::iter::from_fn(|| used.get(next.fetch_add(1, Ordering::Relaxed))).map(|index| (*index, one(*index))).collect::<Vec<_>>();
+        let mut images: Vec<Option<Result<Loaded>>> = uses.iter().map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..used.len().min(rayon::current_num_threads())).map(|_| scope.spawn(work)).collect();
+            for worker in workers {
+                let loaded = worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                loaded.into_iter().for_each(|(index, image)| images[index] = Some(image));
+            }
+        });
+        images
     }
 
     fn join(&mut self, pieces: Vec<Piece>) -> Result<()> {

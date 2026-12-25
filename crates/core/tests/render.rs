@@ -3,6 +3,7 @@ mod render_kit;
 use focusviewer::camera::Camera;
 use focusviewer::geometry::Span;
 use focusviewer::render::{Model, Options, Quality, Wire, cells, thumbnail};
+use focusviewer::scene::{Load, Scene};
 use glam::Vec2;
 use render_kit::*;
 use serde_json::json;
@@ -117,7 +118,7 @@ fn hidden_materials_are_not_drawn() {
 #[test]
 fn hidden_materials_leave_the_grid_and_the_rest_close_up() {
     let mut renderer = renderer();
-    let mut scene = focusviewer::scene::Scene::open_swatches(&models().join("still.glb")).unwrap();
+    let mut scene = Scene::open_swatches(&models().join("still.glb")).unwrap();
     let count = scene.swatches.len();
     let mut model = upload(&mut renderer, &mut scene);
     assert!(model.layout(SIZE, 0.0) == cells(count, SIZE, 0.0).into_iter().map(Some).collect::<Vec<_>>());
@@ -257,7 +258,7 @@ fn tight_framing_fills_the_frame_and_round_framing_fits_the_sphere() {
     assert!(round.distance > tight.distance);
 }
 
-fn marked_scene() -> focusviewer::scene::Scene {
+fn marked_scene() -> Scene {
     let mut gltf = Gltf::default();
     gltf.place(&Mesh::cube(1.0), color([0.6, 0.6, 0.6, 1.0]), [0.0; 3], [1.0; 3]);
     gltf.place(&Mesh::cube(0.25), unlit([1.0, 0.0, 0.0, 1.0]), [0.0, 0.0, 1.1], [1.0; 3]);
@@ -703,7 +704,7 @@ fn still_textures_never_flip() {
     }
 }
 
-fn thumb(scene: &mut focusviewer::scene::Scene, size: u32) -> Shot {
+fn thumb(scene: &mut Scene, size: u32) -> Shot {
     let mut renderer = renderer();
     Shot::new(size, size, thumbnail(&mut renderer, scene, size).unwrap())
 }
@@ -891,5 +892,23 @@ fn every_way_of_storing_triangles_draws_the_same() {
         plain.save(&format!("spans_{alpha}"));
         assert!([[255, 0, 0], [0, 255, 0]].iter().all(|cube| plain.count(|pixel| (0..3).all(|c| (pixel[c] > 60) == (cube[c] > 0))) > 40), "{alpha}: both cubes show");
         assert!(plain.changed(&scattered, 2) == 0 && wires.changed(&scattered_wires, 2) == 0, "{alpha}: {} {}", plain.changed(&scattered, 2), wires.changed(&scattered_wires, 2));
+    }
+}
+
+#[test]
+fn textures_sent_to_the_graphics_card_while_loading_look_the_same() {
+    for name in ["cutout.glb", "tex.obj", "pack/assets/minecraft/models/block/lamp.json"] {
+        let path = models().join(name);
+        let shot = |early: bool| {
+            let mut renderer = renderer();
+            let device = renderer.gpu.device.clone();
+            let give = || Some(device.clone());
+            let mut scene = Scene::open_as(&path, Load { device: if early { Some(&give) } else { None }, ..Default::default() }).unwrap();
+            assert_eq!(scene.images.iter().flatten().count() == 0, early, "{name}");
+            let mut model = upload(&mut renderer, &mut scene);
+            let view = view(&model, &scene, SIZE);
+            draw(&mut renderer, &mut model, &view, &PLAIN, 1, SIZE)
+        };
+        assert!(shot(true) == shot(false), "{name}");
     }
 }
