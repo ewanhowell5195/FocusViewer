@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-const UPLOAD: usize = 4 << 20;
+const UPLOAD: usize = 256 << 10;
 
 pub struct Gpu {
     pub device: ID3D11Device,

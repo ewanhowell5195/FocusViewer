@@ -5,6 +5,7 @@ pub mod geometry;
 pub mod gltf;
 pub mod gpu;
 pub mod image;
+mod memory;
 pub mod picture;
 pub mod render;
 pub mod rig;
