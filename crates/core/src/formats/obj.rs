@@ -2,7 +2,7 @@ use super::builder::{Builder, Part, Shape, linear_color};
 use super::fbx::{Import, palette, shown, used};
 use super::mesh::{Corners, Layer, Links, Welder, triangulate, weld};
 use crate::disk::Input;
-use crate::geometry::{pack_normal, quantize};
+use crate::geometry::{half_uvs, pack_normal, quantize, whole};
 use crate::gltf::File;
 use anyhow::{Context, Result, bail, ensure};
 use glam::{DVec3, Mat4, Vec3};
@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const AT_ONCE: usize = 32;
 const NONE: u32 = u32::MAX;
@@ -27,8 +27,8 @@ enum Mark {
 }
 
 enum List {
-    Narrow(Vec<u16>, u32),
-    Wide(Vec<u32>),
+    Narrow(Arc<Vec<u16>>, u32),
+    Wide(Arc<Vec<u32>>),
 }
 
 struct Faces {
@@ -67,6 +67,8 @@ struct Mesh {
 struct Geometry {
     points: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
+    halves: Vec<[u16; 2]>,
+    wide: OnceLock<Vec<[f32; 2]>>,
     normals: Vec<u32>,
     colors: Vec<[u16; 4]>,
     faces: Vec<Arc<Faces>>,
@@ -244,9 +246,17 @@ impl List {
     fn new(values: impl Iterator<Item = u32> + Clone) -> Self {
         let (low, high) = values.clone().filter(|value| *value != NONE).fold((NONE, 0), |(low, high), value| (low.min(value), high.max(value)));
         match high.saturating_sub(low) {
-            _ if low == NONE => Self::Wide(Vec::new()),
-            0..NARROW => Self::Narrow(values.map(|value| if value == NONE { NARROW } else { value - low } as u16).collect(), low),
-            _ => Self::Wide(values.collect()),
+            _ if low == NONE => Self::Wide(Arc::default()),
+            0..NARROW => Self::Narrow(Arc::new(values.map(|value| if value == NONE { NARROW } else { value - low } as u16).collect()), low),
+            _ => Self::Wide(Arc::new(values.collect())),
+        }
+    }
+
+    fn share(self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Narrow(list, low), Self::Narrow(known, _)) if list == *known => Self::Narrow(known.clone(), low),
+            (Self::Wide(list), Self::Wide(known)) if list == *known => Self::Wide(known.clone()),
+            (list, _) => list,
         }
     }
 
@@ -272,7 +282,10 @@ impl Faces {
             ends = Vec::new();
         }
         ends.shrink_to_fit();
-        Self { points: List::new(corners.iter().map(|corner| corner[0].min(last))), uvs: list(1), normals: list(2), ends, every: if even { every } else { 0 }, count }
+        let points = List::new(corners.iter().map(|corner| corner[0].min(last)));
+        let uvs = list(1).share(&points);
+        let normals = list(2).share(&points).share(&uvs);
+        Self { points, uvs, normals, ends, every: if even { every } else { 0 }, count }
     }
 
     fn end(&self, faces: usize) -> usize {
@@ -305,7 +318,7 @@ impl Geometry {
         }
         ensure!(total.iter().all(|count| *count < NONE as usize), "the model is too large");
 
-        let mut out = Geometry { points: Vec::with_capacity(total[0]), uvs: Vec::with_capacity(total[1]), normals: Vec::with_capacity(total[2]), colors: Vec::new(), faces: Vec::with_capacity(blocks.len()), meshes: Vec::new(), materials: Vec::new(), libraries: Vec::new(), smoothed: false };
+        let mut out = Geometry { points: Vec::with_capacity(total[0]), uvs: Vec::with_capacity(total[1]), halves: Vec::new(), wide: OnceLock::new(), normals: Vec::with_capacity(total[2]), colors: Vec::new(), faces: Vec::with_capacity(blocks.len()), meshes: Vec::new(), materials: Vec::new(), libraries: Vec::new(), smoothed: false };
         let mut painted = Vec::new();
         let mut marks = Vec::with_capacity(blocks.len());
         let blocks: Vec<_> = blocks.into_iter().zip(starts).zip(sizes).collect();
@@ -336,6 +349,9 @@ impl Geometry {
         }
         if !out.colors.is_empty() {
             out.colors.resize(total[0], [0, 0, 0, u16::MAX]);
+        }
+        if let Some(halves) = half_uvs(&out.uvs).filter(|_| total[2] > 0) {
+            (out.halves, out.uvs) = (halves, Vec::new());
         }
         let zbrush = input.head(HEAD)?.windows(23).any(|text| text == b"File exported by ZBrush");
         out.divide(&marks, zbrush);
@@ -415,43 +431,53 @@ impl Geometry {
         normals.into_iter().map(|normal| pack_normal(normal.normalize_or_zero())).collect()
     }
 
+    fn uv(&self, spot: u32) -> [f32; 2] {
+        self.halves.get(spot as usize).map(|uv| uv.map(whole)).or_else(|| self.uvs.get(spot as usize).copied()).unwrap_or_default()
+    }
+
+    fn wide_uvs(&self) -> &[[f32; 2]] {
+        if self.halves.is_empty() { &self.uvs } else { self.wide.get_or_init(|| self.halves.iter().map(|uv| uv.map(whole)).collect()) }
+    }
+
     fn creased(&self, group: Group) -> Part {
+        let list = if group.textured { self.wide_uvs() } else { &[] };
         let (mut vertex, mut uvs) = (Vec::new(), Vec::new());
         for (run, _) in group.runs {
             for outline in run.outlines() {
                 self.triangles(&run.chunk, outline.clone(), |triangle| {
                     let corners = triangle.map(|corner| outline.start + corner);
                     vertex.extend(corners.map(|corner| run.chunk.points.at(corner)));
-                    if group.textured && !self.uvs.is_empty() {
+                    if !list.is_empty() {
                         uvs.extend(corners.map(|corner| run.chunk.uvs.at(corner)));
                     }
                 });
             }
         }
         let colors = if group.painted { Layer::Points(self.colors.as_slice().into()) } else { Layer::None };
-        Corners { vertex, uvs: Layer::Linked { list: self.uvs.as_slice().into(), links: Links::Own(uvs), rest: [0.0; 2] }, colors, ..Default::default() }.part(&self.points, group.material).0
+        Corners { vertex, uvs: Layer::Linked { list: list.into(), links: Links::Own(uvs), rest: [0.0; 2] }, colors, ..Default::default() }.part(&self.points, group.material).0
     }
 
     fn shaded(&self, group: Group, made: &[u32]) -> Part {
-        let with_uvs = group.textured && !self.uvs.is_empty();
+        let with_uvs = group.textured && !(self.uvs.is_empty() && self.halves.is_empty());
         let mut welder = Welder::new();
-        let (mut indices, mut ids) = (Vec::new(), Vec::new());
-        let (mut from, mut uvs, mut normals): (Vec<u32>, Vec<[f32; 2]>, Vec<u32>) = Default::default();
+        let corners: usize = group.runs.iter().flat_map(|(run, _)| run.outlines()).map(|outline| outline.len().saturating_sub(2) * 3).sum();
+        let (mut indices, mut ids) = (Vec::with_capacity(corners), Vec::new());
+        let (mut from, mut spots, mut normals): (Vec<u32>, Vec<u32>, Vec<u32>) = Default::default();
         for (run, first) in group.runs {
             let start = run.corners().start;
             for outline in run.outlines() {
                 ids.clear();
                 for corner in outline.clone() {
                     let point = run.chunk.points.at(corner);
-                    let uv = if with_uvs { self.uvs.get(run.chunk.uvs.at(corner) as usize).copied().unwrap_or_default() } else { [0.0; 2] };
+                    let spot = if with_uvs { run.chunk.uvs.at(corner) } else { NONE };
                     let normal = self.normals.get(run.chunk.normals.at(corner) as usize).map_or_else(|| made[first + corner - start], |normal| *normal);
                     let row = |point: u32, uv: [f32; 2], normal: u32| [point, uv[0].to_bits(), uv[1].to_bits(), normal];
-                    let (id, fresh) = welder.add(row(point, uv, normal), |id| row(from[id as usize], if with_uvs { uvs[id as usize] } else { [0.0; 2] }, normals[id as usize]));
+                    let (id, fresh) = welder.add(row(point, self.uv(spot), normal), |id| row(from[id as usize], if with_uvs { self.uv(spots[id as usize]) } else { [0.0; 2] }, normals[id as usize]));
                     if fresh {
                         from.push(point);
                         normals.push(normal);
                         if with_uvs {
-                            uvs.push(uv);
+                            spots.push(spot);
                         }
                     }
                     ids.push(id);
@@ -460,12 +486,14 @@ impl Geometry {
             }
         }
         drop(welder);
-        uvs.shrink_to_fit();
+        spots.shrink_to_fit();
+        from.shrink_to_fit();
         normals.shrink_to_fit();
         indices.shrink_to_fit();
         Part {
             positions: from.iter().map(|point| self.points[*point as usize]).collect(),
-            uvs,
+            uvs: if self.halves.is_empty() { spots.iter().map(|spot| self.uv(*spot)).collect() } else { Vec::new() },
+            half_uvs: if self.halves.is_empty() { Vec::new() } else { spots.iter().map(|spot| self.halves.get(*spot as usize).copied().unwrap_or_default()).collect() },
             normals,
             colors: if group.painted { from.iter().map(|point| self.colors[*point as usize]).collect() } else { Vec::new() },
             indices,
@@ -502,7 +530,7 @@ impl Geometry {
             .into_par_iter()
             .flat_map_iter(|group| {
                 let lines = self.lines(&group);
-                [if creased { self.creased(group) } else { self.shaded(group, &made) }, lines]
+                [if creased { self.creased(group) } else { self.shaded(group, &made) }, lines].map(Part::narrowed)
             })
             .collect()
     }

@@ -1,11 +1,12 @@
 use crate::disk::Input;
 use crate::formats;
-use crate::geometry::{Geometry, Indices, Kind, SkinVertex, Span, pack, quantize, unpack};
+use crate::geometry::{Geometry, HALF_UV_STRIDE, Indices, Kind, STREAMS, STRIDES, SkinVertex, Span, UV, half_uvs, pack, quantize, unpack};
 use crate::gltf::{self, DracoMesh, File, GuiLight, Primitive, TextureInfo};
 use crate::image::{Budget, Coverage, Pixels};
 use crate::render::{texture_limit, upload_textures};
 use crate::rig::{Pose, Rig};
 use anyhow::{Context, Result, bail, ensure};
+use bytemuck::NoUninit;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use rayon::prelude::*;
 use serde_json::Value;
@@ -149,6 +150,7 @@ struct Loaded {
 pub struct Scene {
     pub pieces: Vec<Geometry>,
     pub vertices: usize,
+    pub strides: [usize; STREAMS],
     pub index_bytes: usize,
     pub batches: Vec<Batch>,
     pub morphs: Vec<Morph>,
@@ -303,9 +305,13 @@ impl Reader<'_> {
         Ok(out)
     }
 
+    fn own<T: NoUninit + Send + Sync>(&self, name: &str) -> Option<Vec<T>> {
+        let accessor = self.primitive.attributes.get(name).filter(|_| self.slots.is_none() && self.draco.is_none())?;
+        self.file.own(*accessor)
+    }
+
     fn refit<const N: usize>(&self, name: &str, blank: [f32; N], mut make: impl FnMut(usize, [f32; N]) -> [f32; N]) -> Result<Vec<[f32; N]>> {
-        let accessor = self.primitive.attributes.get(name).filter(|_| self.slots.is_none() && self.draco.is_none());
-        let Some(mut rows) = accessor.and_then(|accessor| self.file.own::<[f32; N]>(*accessor)) else { return self.read(name, blank, make) };
+        let Some(mut rows) = self.own::<[f32; N]>(name) else { return self.read(name, blank, make) };
         rows.resize(self.count, blank);
         rows.iter_mut().enumerate().for_each(|(at, row)| *row = make(at, *row));
         Ok(rows)
@@ -548,7 +554,12 @@ fn build_piece(file: &File, instance: &Instance, draco: Option<&DracoMesh>, rig:
             }
         })?;
     }
-    let uvs = if needs.uv { reader.refit::<2>("TEXCOORD_0", [0.0; 2], |_, uv| uv)? } else { Vec::new() };
+    let mut halves = reader.own::<[u16; 2]>("TEXCOORD_0").filter(|_| needs.uv).unwrap_or_default();
+    halves.resize(if halves.is_empty() { 0 } else { count }, [0; 2]);
+    let mut uvs = if needs.uv && halves.is_empty() { reader.refit::<2>("TEXCOORD_0", [0.0; 2], |_, uv| uv)? } else { Vec::new() };
+    if let Some(exact) = half_uvs(&uvs).filter(|exact| !exact.is_empty()) {
+        (halves, uvs) = (exact, Vec::new());
+    }
     let second_uvs = if needs.second_uv { reader.refit::<2>("TEXCOORD_1", [0.0; 2], |_, uv| uv)? } else { Vec::new() };
     let mut colors = reader.read::<4, _>("COLOR_0", [u16::MAX; 4], |_, color| color.map(quantize))?;
     let see_through = colors.iter().any(|color| color[3] < 65000);
@@ -569,7 +580,7 @@ fn build_piece(file: &File, instance: &Instance, draco: Option<&DracoMesh>, rig:
         }
     }
     let skin = if still { Vec::new() } else { skin };
-    let geometry = Geometry { count, positions, normals, tangents, uvs, second_uvs, colors, skin, indices, ..Default::default() };
+    let geometry = Geometry { count, positions, normals, tangents, uvs, half_uvs: halves, second_uvs, colors, skin, indices, ..Default::default() };
     Ok(Piece { material, topology, motion, mirrored: turned && !still, geometry, targets: kept, node: instance.node, posed, see_through, grounded: false })
 }
 
@@ -974,7 +985,7 @@ impl Scene {
                 floor = Some(floor.map_or(under.y, |floor: f32| floor.min(under.y)));
             }
         }
-        let mut scene = Scene { pieces: Vec::new(), vertices: 0, index_bytes: 0, batches: Vec::new(), morphs: Vec::new(), materials, names, textures, images: pictures, views, rig, outline: outline(&pieces), low, high, mass: mass(&pieces, low, high), floor: floor.unwrap_or(low.y), triangles: 0, problems, swatches: std::mem::take(&mut file.swatches), files, gui };
+        let mut scene = Scene { pieces: Vec::new(), vertices: 0, strides: STRIDES, index_bytes: 0, batches: Vec::new(), morphs: Vec::new(), materials, names, textures, images: pictures, views, rig, outline: outline(&pieces), low, high, mass: mass(&pieces, low, high), floor: floor.unwrap_or(low.y), triangles: 0, problems, swatches: std::mem::take(&mut file.swatches), files, gui };
         settle_alpha(&mut scene, &see_through, &coverages);
         pieces.retain(|piece| !piece.geometry.indices.is_empty());
         pieces.sort_by_key(|piece| (scene.materials[piece.material].alpha, piece.motion, piece.mirrored, piece.material, piece.topology, piece.grounded));
@@ -1042,8 +1053,15 @@ impl Scene {
     fn join(&mut self, pieces: Vec<Piece>) -> Result<()> {
         ensure!(pieces.iter().map(|piece| piece.geometry.count).sum::<usize>() < u32::MAX as usize && pieces.iter().map(|piece| piece.geometry.indices.len()).sum::<usize>() < u32::MAX as usize, "the model is too large");
         let mut shared = None;
+        let exact = pieces.iter().all(|piece| piece.geometry.uvs.is_empty());
+        if exact {
+            self.strides[UV] = HALF_UV_STRIDE;
+        }
         for piece in pieces {
             let mut geometry = piece.geometry;
+            if !exact {
+                geometry.widen_uvs();
+            }
             let first_vertex = self.vertices as u32;
             let index_count = geometry.indices.len() as u32;
             self.vertices += geometry.count;

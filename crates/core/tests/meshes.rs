@@ -323,6 +323,22 @@ fn obj_makes_normals_only_where_they_are_missing() {
 }
 
 #[test]
+fn obj_texture_coordinates_survive_with_and_without_normals() {
+    let folder = Folder::new("obj-uv-sizes");
+    folder.write("paint.png", png(1, 1, &[9, 9, 9, 255]));
+    folder.write("paint.mtl", "newmtl paint\nmap_Kd paint.png\n");
+    for (first, exact) in [("0.25", true), ("0.3", false)] {
+        folder.write("both.obj", format!("mtllib paint.mtl\nusemtl paint\n{FOLD}vn 0 0 1\nvt {first} 0.5\nvt 1 0\nvt 0 2\no given\nf 1/1/1 3/2/1 2/3/1\no made\nf 1/3 2/2 4/1\n"));
+        let scene = folder.open("both.obj");
+        assert!(scene.pieces.iter().all(|piece| piece.uvs.is_empty() == exact));
+        let first: f32 = first.parse().unwrap();
+        let mut uvs: Vec<[f32; 2]> = common::corners(&scene).iter().map(|vertex| vertex.uv0).collect();
+        uvs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(uvs, [[0.0, -1.0], [0.0, -1.0], [first, 0.5], [first, 0.5], [1.0, 1.0], [1.0, 1.0]]);
+    }
+}
+
+#[test]
 fn obj_reads_zbrush_colours() {
     let scene = parse("v 0 0 0\nv 1 0 0\nv 0 1 0\n#MRGB ffff0000ffff0000ffff0000\nf 1 2 3\n", "sculpt.obj");
     assert!(colors(&scene).iter().all(|color| near(color[0], 1.0) && near(color[1], 0.0)));

@@ -1,5 +1,5 @@
 use crate::disk::Input;
-use crate::geometry::unpack;
+use crate::geometry::{unpack, whole};
 use crate::image::{self, Coverage, Pixels, Share, Source};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytemuck::{NoUninit, cast_slice};
@@ -324,6 +324,7 @@ pub enum GuiLight {
 }
 
 pub const PACKED: u32 = u32::MAX;
+pub const HALF: u32 = u32::MAX - 1;
 
 pub trait Rows: Send + Sync {
     fn any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
@@ -423,7 +424,7 @@ pub fn percent_decode(text: &str) -> String {
 fn component_size(component: u32) -> Result<usize> {
     Ok(match component {
         5120 | 5121 => 1,
-        5122 | 5123 => 2,
+        5122 | 5123 | HALF => 2,
         5125 | 5126 | PACKED => 4,
         other => bail!("unknown component type {other}"),
     })
@@ -451,6 +452,7 @@ fn read_float(bytes: &[u8], component: u32, normalized: bool) -> f32 {
         (5122, true) => (i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32767.0).max(-1.0),
         (5123, false) => u16::from_le_bytes([bytes[0], bytes[1]]) as f32,
         (5123, true) => u16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 65535.0,
+        (HALF, _) => whole(u16::from_le_bytes([bytes[0], bytes[1]])),
         (5125, _) => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32,
         _ => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
     }
@@ -605,8 +607,16 @@ impl File {
         let mut rows = held.rows.lock().unwrap_or_else(PoisonError::into_inner);
         let list = rows.as_ref()?.clone().any().downcast::<Vec<T>>().ok().filter(|list| list.len() == known.count)?;
         *rows = None;
-        held.users.store(0, Ordering::Release);
-        Arc::try_unwrap(list).ok()
+        match Arc::try_unwrap(list) {
+            Ok(list) => {
+                held.users.store(0, Ordering::Release);
+                Some(list)
+            }
+            Err(list) => {
+                *rows = Some(list);
+                None
+            }
+        }
     }
 
     fn unpack_view(&self, packed: &Value) -> Result<Vec<u8>> {

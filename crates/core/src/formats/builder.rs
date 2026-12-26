@@ -1,4 +1,4 @@
-use crate::gltf::{Accessor, Animation, AnimationSampler, BufferView, Channel, Document, File, GuiLight, Image, Material, Mesh, Node, PACKED, PbrMetallicRoughness, Primitive, Rows, Sampler, Scene, Skin, Target, Texture, TextureInfo, percent_decode};
+use crate::gltf::{Accessor, Animation, AnimationSampler, BufferView, Channel, Document, File, GuiLight, HALF, Image, Material, Mesh, Node, PACKED, PbrMetallicRoughness, Primitive, Rows, Sampler, Scene, Skin, Target, Texture, TextureInfo, percent_decode};
 use crate::image::{Feed, Source};
 use crate::scene::{SHADE, UNSURE_ALPHA};
 use bytemuck::NoUninit;
@@ -24,13 +24,24 @@ pub struct Part {
     pub normals: Vec<u32>,
     pub shades: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    pub half_uvs: Vec<[u16; 2]>,
     pub colors: Vec<[u16; 4]>,
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
+    pub narrow: Vec<u16>,
     pub targets: Vec<Shift>,
     pub shape: Shape,
     pub material: Option<usize>,
+}
+
+impl Part {
+    pub fn narrowed(mut self) -> Self {
+        if self.positions.len() <= u16::MAX as usize {
+            self.narrow = std::mem::take(&mut self.indices).into_iter().map(|index| index as u16).collect();
+        }
+        self
+    }
 }
 
 #[derive(Default)]
@@ -159,7 +170,7 @@ impl Builder {
     pub fn mesh(&mut self, parts: Vec<Part>) -> Option<usize> {
         let mut primitives = Vec::new();
         for part in parts {
-            if part.positions.is_empty() || (part.indices.is_empty() && part.shape != Shape::Points) {
+            if part.positions.is_empty() || (part.indices.is_empty() && part.narrow.is_empty() && part.shape != Shape::Points) {
                 continue;
             }
             let mut attributes = HashMap::from([("POSITION".to_string(), self.accessor(part.positions, FLOAT, "VEC3"))]);
@@ -172,6 +183,9 @@ impl Builder {
             }
             if !part.uvs.is_empty() {
                 add("TEXCOORD_0", self.accessor(part.uvs, FLOAT, "VEC2"));
+            }
+            if !part.half_uvs.is_empty() {
+                add("TEXCOORD_0", self.accessor(part.half_uvs, HALF, "VEC2"));
             }
             if !part.colors.is_empty() {
                 let colors = self.accessor(part.colors, USHORT, "VEC4");
@@ -193,7 +207,11 @@ impl Builder {
                     shift
                 })
                 .collect();
-            let indices = (!part.indices.is_empty()).then(|| self.accessor(part.indices, UINT, "SCALAR"));
+            let indices = match (part.indices.is_empty(), part.narrow.is_empty()) {
+                (false, _) => Some(self.accessor(part.indices, UINT, "SCALAR")),
+                (true, false) => Some(self.accessor(part.narrow, USHORT, "SCALAR")),
+                _ => None,
+            };
             primitives.push(Primitive { attributes, indices, material: part.material, mode: part.shape as u32, targets, extensions: Value::Null });
         }
         if primitives.is_empty() {

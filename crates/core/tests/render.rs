@@ -1025,3 +1025,23 @@ fn turning_a_large_see_through_model_sorts_it_again() {
     fresh.save("sorted_again");
     assert!(fresh.covered() > 500 && fresh.changed(&turned, 1) == 0, "{} pixels differ", fresh.changed(&turned, 1));
 }
+
+#[test]
+fn texture_coordinates_look_the_same_in_either_size() {
+    let shot = |nudge: f32| {
+        let mut gltf = Gltf::default();
+        let texture = gltf.image(&checks(16, [40, 200, 120]), 16, 16);
+        let mut mesh = Mesh::cube(1.0);
+        mesh.uvs[0][0] += nudge;
+        gltf.place(&mesh, textured(texture), [0.0; 3], [1.0; 3]);
+        let mut scene = gltf.scene();
+        let halved = scene.pieces[0].uvs.is_empty();
+        let mut renderer = renderer();
+        let mut model = upload(&mut renderer, &mut scene);
+        let view = view(&model, &scene, SIZE);
+        (halved, draw(&mut renderer, &mut model, &view, &PLAIN, 1, SIZE))
+    };
+    let ((small, half), (large, whole)) = (shot(0.0), shot(1e-7));
+    assert!(small && !large);
+    assert!(half.covered() > 500 && half.changed(&whole, 1) == 0, "{} pixels differ", half.changed(&whole, 1));
+}

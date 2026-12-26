@@ -249,6 +249,7 @@ struct SortedPiece {
 }
 
 pub struct Model {
+    strides: [usize; STREAMS],
     streams: [Option<ID3D11Buffer>; STREAMS],
     indices: ID3D11Buffer,
     joints: Option<(ID3D11Buffer, ID3D11ShaderResourceView)>,
@@ -341,8 +342,8 @@ pub struct Renderer {
     ps_picture: ID3D11PixelShader,
     ps_present: ID3D11PixelShader,
     ps_raw: ID3D11PixelShader,
-    layout: ID3D11InputLayout,
-    layout_skinned: ID3D11InputLayout,
+    layouts: [ID3D11InputLayout; 2],
+    half_layouts: [ID3D11InputLayout; 2],
     cull: ID3D11RasterizerState,
     cull_mirrored: ID3D11RasterizerState,
     cull_none: ID3D11RasterizerState,
@@ -558,9 +559,9 @@ fn upload_geometry(gpu: &Gpu, scene: &mut Scene, mut sorted: Option<&mut Sorted>
         if !morphs && pieces.iter().all(|piece| piece.stream(stream).is_empty()) {
             continue;
         }
-        let buffer = buffer.insert(gpu.empty(scene.vertices * STRIDES[stream], D3D11_BIND_VERTEX_BUFFER)?);
+        let buffer = buffer.insert(gpu.empty(scene.vertices * scene.strides[stream], D3D11_BIND_VERTEX_BUFFER)?);
         for piece in &mut pieces {
-            let (start, size) = (piece.first as usize * STRIDES[stream], piece.count * STRIDES[stream]);
+            let (start, size) = (piece.first as usize * scene.strides[stream], piece.count * scene.strides[stream]);
             let fill = if piece.stream(stream).is_empty() { vec![if stream == COLORS { u8::MAX } else { 0 }; size] } else { Vec::new() };
             uploads.place(buffer, start, if fill.is_empty() { piece.stream(stream) } else { &fill })?;
             piece.free(stream);
@@ -646,6 +647,7 @@ impl Model {
 
         let batches = std::mem::take(&mut scene.batches);
         let mut model = Self {
+            strides: scene.strides,
             streams,
             indices,
             joints,
@@ -917,11 +919,11 @@ impl Renderer {
             unsafe { device.CreatePixelShader(code, None, Some(&mut shader))? };
             made(shader)
         };
-        let elements = [
+        let elements = |uv: DXGI_FORMAT| [
             layout_element(s!("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, POSITION),
             layout_element(s!("NORMAL"), 0, DXGI_FORMAT_R32_UINT, NORMAL),
             layout_element(s!("TANGENT"), 0, DXGI_FORMAT_R32_UINT, TANGENT),
-            layout_element(s!("TEXCOORD"), 0, DXGI_FORMAT_R32G32_FLOAT, UV),
+            layout_element(s!("TEXCOORD"), 0, uv, UV),
             layout_element(s!("TEXCOORD"), 1, DXGI_FORMAT_R32G32_FLOAT, SECOND_UV),
             layout_element(s!("COLOR"), 0, DXGI_FORMAT_R16G16B16A16_UNORM, COLORS),
             layout_element(s!("JOINTS"), 0, DXGI_FORMAT_R16G16B16A16_UINT, SKIN),
@@ -932,6 +934,7 @@ impl Renderer {
             unsafe { device.CreateInputLayout(elements, code, Some(&mut layout))? };
             made(layout)
         };
+        let layouts = |uv: DXGI_FORMAT| -> Result<_> { Ok([layout(&elements(uv)[..6], shader!("vs_model"))?, layout(&elements(uv), shader!("vs_model_skinned"))?]) };
         let raster = |fill, cull, mirrored: bool, bias: i32, slope: f32, clip: bool| -> Result<ID3D11RasterizerState> {
             let mut state = None;
             let desc = D3D11_RASTERIZER_DESC { FillMode: fill, CullMode: cull, FrontCounterClockwise: (!mirrored).into(), DepthBias: bias, SlopeScaledDepthBias: slope, DepthClipEnable: clip.into(), MultisampleEnable: true.into(), ..Default::default() };
@@ -979,8 +982,8 @@ impl Renderer {
             ps_picture: pixel(shader!("ps_picture"))?,
             ps_present: pixel(shader!("ps_present"))?,
             ps_raw: pixel(shader!("ps_raw"))?,
-            layout: layout(&elements[..6], shader!("vs_model"))?,
-            layout_skinned: layout(&elements, shader!("vs_model_skinned"))?,
+            layouts: layouts(DXGI_FORMAT_R32G32_FLOAT)?,
+            half_layouts: layouts(DXGI_FORMAT_R16G16_FLOAT)?,
             cull: raster(D3D11_FILL_SOLID, D3D11_CULL_BACK, false, 0, 0.0, true)?,
             cull_mirrored: raster(D3D11_FILL_SOLID, D3D11_CULL_BACK, true, 0, 0.0, true)?,
             cull_none: raster(D3D11_FILL_SOLID, D3D11_CULL_NONE, false, 0, 0.0, true)?,
@@ -1087,7 +1090,7 @@ impl Renderer {
         let context = &self.gpu.context;
         unsafe {
             let buffers = model.streams.each_ref().map(|buffer| Some(buffer.as_ref().unwrap_or(&self.blank).clone()));
-            let strides: [u32; STREAMS] = std::array::from_fn(|stream| if model.streams[stream].is_some() { STRIDES[stream] as u32 } else { 0 });
+            let strides: [u32; STREAMS] = std::array::from_fn(|stream| if model.streams[stream].is_some() { model.strides[stream] as u32 } else { 0 });
             let offsets: [u32; STREAMS] = std::array::from_fn(|stream| if model.streams[stream].is_some() || stream == COLORS { 0 } else { 8 });
             context.IASetVertexBuffers(0, STREAMS as u32, Some(buffers.as_ptr()), Some(strides.as_ptr()), Some(offsets.as_ptr()));
             self.bind_indices(model, false);
@@ -1139,7 +1142,8 @@ impl Renderer {
         };
         unsafe {
             let context = &self.gpu.context;
-            context.IASetInputLayout(if skinned { &self.layout_skinned } else { &self.layout });
+            let layouts = if model.strides[UV] == STRIDES[UV] { &self.layouts } else { &self.half_layouts };
+            context.IASetInputLayout(&layouts[skinned as usize]);
             context.VSSetShader(shader, None);
             context.IASetPrimitiveTopology(match topology {
                 Topology::Triangles => D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,

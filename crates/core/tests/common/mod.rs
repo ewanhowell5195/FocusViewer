@@ -100,7 +100,7 @@ pub fn points(scene: &Scene) -> Vec<Point> {
         out.extend((0..piece.count).map(|at| Point {
             position: piece.positions[at],
             normal: direction(&piece.normals, at),
-            uv0: piece.uvs.get(at).copied().unwrap_or_default(),
+            uv0: piece.uv(at).unwrap_or_default(),
             color: piece.colors.get(at).copied().unwrap_or([u16::MAX; 4]),
         }));
     }

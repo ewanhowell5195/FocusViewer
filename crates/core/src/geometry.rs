@@ -15,6 +15,7 @@ pub const COLORS: usize = 5;
 pub const SKIN: usize = 6;
 pub const STREAMS: usize = 7;
 pub const STRIDES: [usize; STREAMS] = [12, 4, 4, 8, 8, 8, 16];
+pub const HALF_UV_STRIDE: usize = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, NoUninit)]
@@ -34,6 +35,28 @@ pub enum Kind {
 
 pub fn quantize(value: f32) -> u16 {
     (value.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
+}
+
+pub fn half(value: f32) -> Option<u16> {
+    let bits = value.to_bits();
+    let sign = (bits >> 16 & 0x8000) as u16;
+    let power = (bits >> 23 & 0xff) as i32 - 112;
+    match power {
+        _ if value == 0.0 => Some(sign),
+        1..=30 if bits & 0x1fff == 0 => Some(sign | (power as u16) << 10 | (bits >> 13 & 0x3ff) as u16),
+        _ => None,
+    }
+}
+
+pub fn whole(half: u16) -> f32 {
+    let sign = (half as u32 & 0x8000) << 16;
+    let size = (half as u32 & 0x7fff) << 13;
+    f32::from_bits(if size == 0 { sign } else { sign | (size + (112 << 23)) })
+}
+
+pub fn half_uvs(uvs: &[[f32; 2]]) -> Option<Vec<[u16; 2]>> {
+    let exact = uvs.iter().flatten().all(|value| half(*value).is_some());
+    exact.then(|| uvs.iter().map(|uv| uv.map(|value| half(value).unwrap_or_default())).collect())
 }
 
 pub fn pack(direction: Vec3, kind: Kind) -> u32 {
@@ -253,6 +276,7 @@ pub struct Geometry {
     pub normals: Vec<u32>,
     pub tangents: Vec<u32>,
     pub uvs: Vec<[f32; 2]>,
+    pub half_uvs: Vec<[u16; 2]>,
     pub second_uvs: Vec<[f32; 2]>,
     pub colors: Vec<[u16; 4]>,
     pub skin: Vec<SkinVertex>,
@@ -260,11 +284,21 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    pub fn uv(&self, at: usize) -> Option<[f32; 2]> {
+        self.half_uvs.get(at).map(|uv| uv.map(whole)).or_else(|| self.uvs.get(at).copied())
+    }
+
+    pub fn widen_uvs(&mut self) {
+        let halves = std::mem::take(&mut self.half_uvs);
+        self.uvs.extend(halves.into_iter().map(|uv| uv.map(whole)));
+    }
+
     pub fn stream(&self, stream: usize) -> &[u8] {
         match stream {
             POSITION => cast_slice(&self.positions),
             NORMAL => cast_slice(&self.normals),
             TANGENT => cast_slice(&self.tangents),
+            UV if !self.half_uvs.is_empty() => cast_slice(&self.half_uvs),
             UV => cast_slice(&self.uvs),
             SECOND_UV => cast_slice(&self.second_uvs),
             COLORS => cast_slice(&self.colors),
@@ -277,7 +311,7 @@ impl Geometry {
             POSITION => self.positions = Vec::new(),
             NORMAL => self.normals = Vec::new(),
             TANGENT => self.tangents = Vec::new(),
-            UV => self.uvs = Vec::new(),
+            UV => (self.uvs, self.half_uvs) = Default::default(),
             SECOND_UV => self.second_uvs = Vec::new(),
             COLORS => self.colors = Vec::new(),
             _ => self.skin = Vec::new(),
@@ -305,6 +339,19 @@ mod tests {
         assert_eq!(unpack(pack(Vec3::Y, Kind::Shade)), (Vec3::Y, Kind::Shade));
         assert_eq!(unpack(pack(Vec3::ZERO, Kind::Right)), (Vec3::ZERO, Kind::None));
         assert_eq!(unpack(pack(Vec3::NAN, Kind::Right)), (Vec3::ZERO, Kind::None));
+    }
+
+    #[test]
+    fn halves_are_exact_or_refused() {
+        for bits in 0..=u16::MAX {
+            let value = whole(bits);
+            if bits >> 10 & 31 == 0 && bits & 0x7fff != 0 || bits >> 10 & 31 == 31 {
+                continue;
+            }
+            assert_eq!(half(value), Some(bits), "{value}");
+        }
+        assert_eq!([0.0, 0.5, 1.0, -2.0, 65504.0].map(|value| half(value).map(whole)), [0.0, 0.5, 1.0, -2.0, 65504.0].map(Some));
+        assert_eq!([0.1, 65536.0, 1e-9, f32::NAN, f32::INFINITY, 2049.0].map(half), [None; 6]);
     }
 
     #[test]
