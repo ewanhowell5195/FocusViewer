@@ -3,10 +3,13 @@ use crate::geometry::pack_normal;
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 const WIDEST_FAN: usize = 256;
 
 const CREASE: f32 = 35.0;
+const CREASE_MARGIN: f32 = 1e-4;
+const SHADED_AT_ONCE: usize = 3 << 18;
 
 pub struct Welded {
     pub ids: Vec<u32>,
@@ -80,50 +83,100 @@ pub fn place(point: [f32; 3]) -> [u32; 3] {
     point.map(|value| (value + 0.0).to_bits())
 }
 
-fn shade(points: &[[f32; 3]], vertex: &[u32], crease: f32) -> Vec<u32> {
+struct Shading {
+    ids: Vec<u32>,
+    sparse: bool,
+    smooth: Vec<AtomicU32>,
+    sharp: Vec<u32>,
+}
+
+impl Shading {
+    fn id(&self, corner: usize, point: u32) -> usize {
+        match point {
+            _ if self.sparse => self.ids[corner] as usize,
+            point if self.ids.is_empty() => point as usize,
+            point => self.ids[point as usize] as usize,
+        }
+    }
+
+    fn normals(&self) -> impl FnMut(usize, u32) -> u32 {
+        let mut sharp = self.sharp.iter();
+        move |corner, point| match self.smooth[self.id(corner, point)].load(Ordering::Relaxed) {
+            0 => sharp.next().copied().unwrap_or_default(),
+            normal => normal,
+        }
+    }
+}
+
+fn shade(points: &[[f32; 3]], vertex: &[u32], crease: f32) -> Shading {
     let sparse = points.len() > vertex.len();
     let welded = if sparse { weld(vertex.len(), |corner| place(points[vertex[corner as usize] as usize])) } else { weld(points.len(), |point| place(points[point as usize])) };
     let count = welded.firsts.len();
     let ids = if sparse || count < points.len() { welded.ids } else { Vec::new() };
-    let id = |corner: usize| match vertex[corner] {
-        _ if sparse => ids[corner] as usize,
-        point if ids.is_empty() => point as usize,
-        point => ids[point as usize] as usize,
-    };
-    let mut starts = vec![0u32; count + 1];
-    (0..vertex.len()).for_each(|corner| starts[id(corner)] += 1);
-    let mut total = 0;
-    for start in &mut starts {
-        total += *start;
-        *start = total;
-    }
-    let mut around = vec![0u32; vertex.len()];
-    for corner in (0..vertex.len()).rev() {
-        let start = &mut starts[id(corner)];
-        *start -= 1;
-        around[*start as usize] = corner as u32;
-    }
+    drop(welded.firsts);
+    let mut shading = Shading { ids, sparse, smooth: Vec::new(), sharp: Vec::new() };
     let face = |corner: usize| {
         let first = corner / 3 * 3;
         let [a, b, c] = [0, 1, 2].map(|at| Vec3::from(points[vertex[first + at] as usize]));
         let cross = (b - a).cross(c - a);
         (cross, cross.normalize_or_zero())
     };
-    let limit = crease.to_radians().cos();
-    (0..vertex.len())
-        .into_par_iter()
-        .map(|corner| {
-            let own = face(corner).1;
-            let id = id(corner);
-            let fan = &around[starts[id] as usize..starts[id + 1] as usize];
-            if fan.len() > WIDEST_FAN {
-                return pack_normal(own);
+    let mut starts = vec![0u32; count + 1];
+    let mut totals = vec![Vec3::ZERO; count];
+    for (triangle, points) in vertex.as_chunks::<3>().0.iter().enumerate() {
+        let cross = face(triangle * 3).0;
+        for (corner, point) in (triangle * 3..).zip(points) {
+            let id = shading.id(corner, *point);
+            starts[id] += 1;
+            totals[id] += cross;
+        }
+    }
+    let half = (crease.to_radians() / 2.0).cos() + CREASE_MARGIN;
+    shading.smooth = totals.iter().zip(&starts).map(|(total, fan)| if *fan as usize > WIDEST_FAN { 0 } else { pack_normal(total.normalize_or_zero()) }.into()).collect();
+    vertex.as_chunks::<3>().0.par_iter().enumerate().for_each(|(triangle, points)| {
+        let own = face(triangle * 3).1;
+        for (corner, point) in (triangle * 3..).zip(points) {
+            let id = shading.id(corner, *point);
+            let agrees = own.dot(totals[id]) >= half * totals[id].length();
+            if own == Vec3::ZERO || !agrees {
+                shading.smooth[id].store(0, Ordering::Relaxed);
             }
-            let total: Vec3 = fan.iter().map(|other| face(*other as usize)).filter(|(_, normal)| normal.dot(own) >= limit).map(|(cross, _)| cross).sum();
-            let normal = total.normalize_or_zero();
-            pack_normal(if normal == Vec3::ZERO { own } else { normal })
-        })
-        .collect()
+        }
+    });
+    drop(totals);
+    let is_sharp = |corner: &usize| shading.smooth[shading.id(*corner, vertex[*corner])].load(Ordering::Relaxed) == 0;
+    let mut total = 0;
+    for (start, normal) in starts.iter_mut().zip(shading.smooth.iter().map(Some).chain([None])) {
+        if normal.is_some_and(|normal| normal.load(Ordering::Relaxed) == 0) {
+            total += *start;
+        }
+        *start = total;
+    }
+    let mut around = vec![0u32; total as usize];
+    for corner in (0..vertex.len()).rev().filter(is_sharp) {
+        let start = &mut starts[shading.id(corner, vertex[corner])];
+        *start -= 1;
+        around[*start as usize] = corner as u32;
+    }
+    let limit = crease.to_radians().cos();
+    let normal = |corner: usize| {
+        let own = face(corner).1;
+        let id = shading.id(corner, vertex[corner]);
+        let fan = &around[starts[id] as usize..starts[id + 1] as usize];
+        if fan.len() > WIDEST_FAN {
+            return pack_normal(own);
+        }
+        let total: Vec3 = fan.iter().map(|other| face(*other as usize)).filter(|(_, normal)| normal.dot(own) >= limit).map(|(cross, _)| cross).sum();
+        let normal = total.normalize_or_zero();
+        pack_normal(if normal == Vec3::ZERO { own } else { normal })
+    };
+    let mut sharp = Vec::with_capacity(total as usize);
+    for first in (0..vertex.len()).step_by(SHADED_AT_ONCE) {
+        let block = first..vertex.len().min(first + SHADED_AT_ONCE);
+        sharp.extend(block.into_par_iter().filter(is_sharp).map(normal).collect::<Vec<u32>>());
+    }
+    shading.sharp = sharp;
+    shading
 }
 
 #[derive(Default)]
@@ -187,8 +240,9 @@ impl Corners<'_> {
     pub fn part(self, points: &[[f32; 3]], material: usize) -> (Part, Vec<u32>) {
         let mut vertex = self.vertex;
         let (normals, uvs, colors) = (self.normals.filled(), self.uvs.filled(), self.colors.filled());
-        let made = if normals.is_none() { shade(points, &vertex, CREASE) } else { Vec::new() };
-        let normal = |corner: usize, point: u32| if normals.is_none() { made[corner] } else { normals.at(corner, point) };
+        let made = normals.is_none().then(|| shade(points, &vertex, CREASE));
+        let mut made_normals = made.as_ref().map(Shading::normals);
+        let plain = uvs.is_none() && colors.is_none();
         let row = |corner: usize, point: u32, normal: u32| {
             let [u, v] = uvs.at(corner, point).map(f32::to_bits);
             let [r, g, b, a] = colors.at(corner, point).map(u32::from);
@@ -198,16 +252,20 @@ impl Corners<'_> {
         let (mut from, mut firsts, mut kept) = (Vec::new(), Vec::new(), Vec::new());
         for (corner, slot) in vertex.iter_mut().enumerate() {
             let point = *slot;
-            let own = normal(corner, point);
-            let (id, fresh) = welder.add(row(corner, point, own), |id| row(firsts[id as usize] as usize, from[id as usize], kept[id as usize]));
+            let own = made_normals.as_mut().map_or_else(|| normals.at(corner, point), |normal| normal(corner, point));
+            let first = |id: u32| if plain { 0 } else { firsts[id as usize] as usize };
+            let (id, fresh) = welder.add(row(corner, point, own), |id| row(first(id), from[id as usize], kept[id as usize]));
             if fresh {
                 from.push(point);
-                firsts.push(corner as u32);
+                if !plain {
+                    firsts.push(corner as u32);
+                }
                 kept.push(own);
             }
             *slot = id;
         }
-        drop((welder, made));
+        drop((welder, made_normals));
+        drop(made);
         let rows = || firsts.iter().zip(&from).map(|(corner, point)| (*corner as usize, *point));
         let part = Part {
             uvs: if uvs.is_none() { Vec::new() } else { rows().map(|(corner, point)| uvs.at(corner, point)).collect() },
@@ -300,10 +358,38 @@ mod tests {
     fn creases_stay_sharp() {
         let p = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
         let triangles = [0u32, 1, 2, 0, 2, 3, 1, 4, 5, 1, 5, 2];
-        let normals = |crease| shade(&p, &triangles, crease).into_iter().collect::<HashSet<u32>>().len();
+        let normals = |crease| {
+            let shading = shade(&p, &triangles, crease);
+            let mut normal = shading.normals();
+            triangles.iter().enumerate().map(|(corner, point)| normal(corner, *point)).collect::<HashSet<u32>>().len()
+        };
         assert_eq!((normals(30.0), normals(100.0)), (2, 4));
         let corners = Corners { vertex: triangles.to_vec(), ..Default::default() };
         assert_eq!(corners.part(&p, 0).0.positions.len(), 8);
+    }
+
+    #[test]
+    fn shared_normals_match_shading_each_corner_alone() {
+        let side = 24u32;
+        let points: Vec<[f32; 3]> = (0..side * side).map(|at| [(at % side) as f32, (at / side) as f32, ((at * 2_654_435_761u32.wrapping_mul(at)) >> 24) as f32 / if at % side < side / 2 { 900.0 } else { 90.0 }]).collect();
+        let triangles: Vec<u32> = (0..side * (side - 1)).filter(|at| at % side < side - 1).flat_map(|at| [at, at + 1, at + side, at + side, at + 1, at + side + 1]).collect();
+        let cross = |corner: usize| {
+            let [a, b, c] = [0, 1, 2].map(|at| Vec3::from(points[triangles[corner / 3 * 3 + at] as usize]));
+            (b - a).cross(c - a)
+        };
+        let shading = shade(&points, &triangles, CREASE);
+        let mut normal = shading.normals();
+        let (mut shared, mut split) = (0, 0);
+        for (corner, point) in triangles.iter().enumerate() {
+            let own = cross(corner).normalize();
+            let near: Vec<Vec3> = (0..triangles.len()).filter(|other| triangles[*other] == *point).map(cross).collect();
+            let agreeing: Vec<&Vec3> = near.iter().filter(|other| other.normalize().dot(own) >= CREASE.to_radians().cos()).collect();
+            if agreeing.len() == near.len() { shared += 1 } else { split += 1 }
+            let expected = agreeing.into_iter().sum::<Vec3>().normalize();
+            let found = crate::geometry::unpack(normal(corner, *point)).0;
+            assert!(found.distance(expected) < 1e-3, "corner {corner}: {found} is not {expected}");
+        }
+        assert!(shared > 500 && split > 500, "{shared} {split}");
     }
 
     #[test]
