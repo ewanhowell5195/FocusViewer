@@ -1,7 +1,9 @@
-use super::builder::{Builder, Look, Part, guess_cutout, linear_color, surface};
+use super::builder::{Builder, Look, Part, extend, guess_cutout, linear_color, surface};
 use super::{facing, flag, floats, list, number, triple};
 use crate::geometry::pack_normal;
 use crate::gltf::{File, decode_base64};
+use crate::image::MAX_SIZE;
+use crate::scene::{FLIPBOOK, TICKS_PER_SECOND};
 use anyhow::{Context, Result, bail, ensure};
 use glam::{EulerRot, Mat3, Mat4, Vec2, Vec3};
 use serde_json::{Map, Value, json};
@@ -21,6 +23,7 @@ struct Kind {
     per_group: bool,
     per_texture_size: bool,
     animated: bool,
+    ticks: bool,
     rotate_cubes: bool,
     front: bool,
 }
@@ -35,6 +38,7 @@ impl Kind {
             per_group: is(&["optifine_entity", "optifine_part"]),
             per_texture_size: is(&["free", "image", "optifine_entity", "optifine_part", "bedrock_geometry"]) || !KNOWN.contains(&format),
             animated: is(&["bedrock", "bedrock_block", "bedrock_old", "free", "image", "java_block"]) || !KNOWN.contains(&format),
+            ticks: is(&["java_block"]),
             rotate_cubes: !is(&["skin"]),
             front: is(&["java_block"]),
         }
@@ -99,7 +103,32 @@ fn texture_bytes(texture: &Value, folder: Option<&Path>) -> Option<Vec<u8>> {
         .or_else(|| text("source").and_then(|source| source.strip_prefix("data:")).and_then(|data| data.split_once(";base64,")).and_then(|(_, body)| decode_base64(body).ok()))
 }
 
+fn frame_order(texture: &Value, count: usize) -> Vec<(usize, Option<f32>)> {
+    let text = |key: &str| texture.get(key).and_then(Value::as_str).unwrap_or_default();
+    let order: Vec<(usize, Option<f32>)> = match text("frame_order_type") {
+        "backwards" => (0..count).rev().map(|frame| (frame, None)).collect(),
+        "back_and_forth" => (0..count).chain((1..count - 1).rev()).map(|frame| (frame, None)).collect(),
+        "custom" => text("frame_order")
+            .split_whitespace()
+            .filter_map(|entry| {
+                let (frame, time) = entry.split_once(':').unwrap_or((entry, ""));
+                Some((frame.parse::<usize>().ok()? % count, time.parse().ok()))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if order.is_empty() { (0..count).map(|frame| (frame, None)).collect() } else { order }
+}
+
 impl<'a> Load<'a> {
+    fn flipbook(&self, texture: &Value, count: usize) -> Value {
+        let ticks = |time: f32| time.max(1.0) / TICKS_PER_SECOND;
+        let usual = if self.kind.ticks { ticks(number(texture, "frame_time", 1.0)) } else { 1.0 / number(texture, "fps", 7.0).max(1.0) };
+        let seconds = |time: Option<f32>| time.filter(|_| self.kind.ticks).map_or(usual, ticks);
+        let frames: Vec<Value> = frame_order(texture, count).into_iter().map(|(frame, time)| json!([0.0, frame as f32 / count as f32, seconds(time)])).collect();
+        json!({ "frames": frames, "interpolate": self.kind.ticks && flag(texture, "frame_interpolate") == Some(true) })
+    }
+
     fn picture(&mut self, texture: &Value, given: Option<Vec<u8>>) -> Picture {
         let name = texture.get("name").and_then(Value::as_str).unwrap_or("texture");
         let (image, found) = match given.or_else(|| texture_bytes(texture, self.folder)) {
@@ -117,7 +146,7 @@ impl<'a> Load<'a> {
         };
         let size = if self.kind.per_texture_size { Vec2::new(number(texture, "uv_width", self.resolution.x), number(texture, "uv_height", self.resolution.y)) } else { self.resolution };
         let frames = match found {
-            Some(found) if self.kind.animated && found.y > 0.0 && size.y > 0.0 && found.x / found.y != size.x / size.y => ((size.x / size.y) / (found.x / found.y) - 0.05).ceil().max(1.0),
+            Some(found) if self.kind.animated && found.y > 0.0 && found.y <= MAX_SIZE as f32 && size.y > 0.0 && found.x / found.y != size.x / size.y => ((size.x / size.y) / (found.x / found.y) - 0.05).ceil().clamp(1.0, found.y),
             _ => 1.0,
         };
         let mut material = surface([1.0; 3], 1.0, 0.0, ROUGHNESS);
@@ -133,6 +162,9 @@ impl<'a> Load<'a> {
             _ => !self.kind.front,
         });
         guess_cutout(&mut material);
+        if frames > 1.0 {
+            extend(&mut material, FLIPBOOK, self.flipbook(texture, frames as usize));
+        }
         material.name = texture.get("name").and_then(Value::as_str).map(str::to_string);
         Picture { material: self.builder.material(material), size, frames }
     }

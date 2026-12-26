@@ -447,6 +447,42 @@ fn bbmodel_cubes_groups_and_textures() {
 }
 
 #[test]
+fn bbmodel_animated_textures_play() {
+    let source = format!("data:image/png;base64,{}", common::base64(&common::solid_png(16, 64, [9, 9, 9, 255])));
+    let look = |format: &str, options: serde_json::Value| {
+        let mut texture = serde_json::json!({ "name": "strip.png", "uuid": "t", "source": source, "uv_width": 16, "uv_height": 16 });
+        texture.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        let faces: serde_json::Map<String, serde_json::Value> = ["north", "east", "south", "west", "up", "down"].map(|side| (side.to_string(), serde_json::json!({ "uv": [0, 0, 16, 16], "texture": 0 }))).into_iter().collect();
+        let elements = serde_json::json!([{ "uuid": "a", "from": [0, 0, 0], "to": [16, 16, 16], "faces": faces }]);
+        let scene = parse(bbmodel(format, elements, serde_json::json!(["a"]), serde_json::json!([texture])), "strip.bbmodel");
+        let material = &scene.materials[scene.batches[0].material];
+        let lowest = common::points(&scene).iter().map(|point| point.uv0[1]).fold(0.0, f32::max);
+        assert!(material.flipbook.is_empty() || near(lowest, 0.25), "{format} faces cover one frame, not {lowest}");
+        let frames: Vec<(usize, f32)> = material.flipbook.iter().map(|(offset, seconds)| ((offset[1] * 4.0) as usize, *seconds)).collect();
+        (frames, material.interpolate)
+    };
+    let order = |format: &str, options: serde_json::Value| look(format, options).0.into_iter().map(|(frame, _)| frame).collect::<Vec<_>>();
+    for format in ["free", "bedrock", "bedrock_block", "java_block"] {
+        assert_eq!(order(format, serde_json::json!({})), [0, 1, 2, 3], "{format}");
+        assert_eq!(order(format, serde_json::json!({ "frame_order_type": "backwards" })), [3, 2, 1, 0], "{format}");
+        assert_eq!(order(format, serde_json::json!({ "frame_order_type": "back_and_forth" })), [0, 1, 2, 3, 2, 1], "{format}");
+        assert_eq!(order(format, serde_json::json!({ "frame_order_type": "custom", "frame_order": " 2 0  x 5" })), [2, 0, 1], "{format}");
+        assert_eq!(order(format, serde_json::json!({ "frame_order_type": "custom", "frame_order": "" })), [0, 1, 2, 3], "{format}");
+    }
+    assert!(order("optifine_entity", serde_json::json!({})).is_empty());
+    assert!(order("free", serde_json::json!({ "uv_height": 64 })).is_empty(), "a texture as tall as its uv size is one picture");
+
+    let same = |frames: &[(usize, f32)], seconds: f32| frames.iter().all(|(_, found)| near(*found, seconds));
+    assert!(same(&look("free", serde_json::json!({ "frame_time": 9 })).0, 1.0 / 7.0));
+    assert!(same(&look("free", serde_json::json!({ "fps": 20 })).0, 0.05));
+    assert!(same(&look("java_block", serde_json::json!({ "fps": 20, "frame_time": 4 })).0, 0.2));
+    let timed = look("java_block", serde_json::json!({ "frame_time": 2, "frame_order_type": "custom", "frame_order": "0:10 3" })).0;
+    assert!(timed[0].0 == 0 && near(timed[0].1, 0.5) && timed[1].0 == 3 && near(timed[1].1, 0.1), "{timed:?}");
+    assert!(look("java_block", serde_json::json!({ "frame_interpolate": true })).1);
+    assert!(!look("free", serde_json::json!({ "frame_interpolate": true })).1);
+}
+
+#[test]
 fn bbmodel_untextured_faces_get_marker_colours_and_missing_textures_are_reported() {
     let elements = serde_json::json!([{ "uuid": "a", "from": [0, 0, 0], "to": [8, 8, 8], "color": 1 }, { "uuid": "b", "from": [8, 0, 0], "to": [16, 8, 8], "color": 1, "faces": { "north": { "texture": 0 } } }]);
     let scene = parse(bbmodel("java_block", elements, serde_json::json!(["a", "b"]), serde_json::json!([{ "name": "lost.png" }])), "plain.bbmodel");
