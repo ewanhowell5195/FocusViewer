@@ -336,6 +336,10 @@ impl Gltf {
     }
 
     pub fn scene(&self) -> Scene {
+        Scene::parse(self.bytes(), None).unwrap()
+    }
+
+    pub fn bytes(&self) -> Vec<u8> {
         let document = json!({
             "asset": { "version": "2.0" },
             "scene": 0,
@@ -350,7 +354,7 @@ impl Gltf {
             "textures": self.textures,
             "animations": self.animations,
         });
-        Scene::parse(serde_json::to_vec(&document).unwrap(), None).unwrap()
+        serde_json::to_vec(&document).unwrap()
     }
 }
 

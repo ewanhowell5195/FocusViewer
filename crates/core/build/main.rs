@@ -19,7 +19,7 @@ const SHADERS: [(&str, &str); 18] = [
     ("ps_floor", "ps_5_0"),
     ("ps_bands", "ps_5_0"),
     ("ps_blur", "ps_5_0"),
-    ("ps_copy", "ps_5_0"),
+    ("ps_average", "ps_5_0"),
     ("ps_picture", "ps_5_0"),
     ("ps_present", "ps_5_0"),
     ("ps_raw", "ps_5_0"),

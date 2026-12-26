@@ -1109,6 +1109,9 @@ impl Viewer {
             (None, None) => screen.renderer.blank(size)?,
         }
         let visible = screen.present(&background, &notes, &buttons, dpi, self.dark)?;
+        if !busy {
+            screen.renderer.rest();
+        }
         match next_frame(busy, visible, self.in_menu) {
             Some(Next::Now) => {
                 let _ = unsafe { InvalidateRect(Some(self.window), None, false) };

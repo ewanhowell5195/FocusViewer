@@ -1,16 +1,17 @@
 use crate::camera::{Camera, View};
 use crate::gltf::GuiLight;
 use crate::formats::linear_color;
-use crate::geometry::{COLORS, NORMAL, POSITION, SECOND_UV, SKIN, STREAMS, STRIDES, Span, TANGENT, UV};
+use crate::geometry::{COLORS, Geometry, Indices, NORMAL, POSITION, SECOND_UV, SKIN, STREAMS, STRIDES, Span, TANGENT, UV};
 use crate::gpu::{Gpu, bytes_of, made};
 use crate::image::Pixels;
 use crate::picture::Shot;
-use crate::scene::{Alpha, Batch, Material, Morph, Motion, SLOTS, Sampling, Scene, TICKS_PER_SECOND, Topology, Wrap};
+use crate::scene::{Alpha, Batch, Channels, Material, Morph, Motion, SLOTS, SURFACE, Sampling, Scene, TICKS_PER_SECOND, Texture, Topology, Wrap};
 use anyhow::{Context, Result};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::f32::consts::TAU;
@@ -35,6 +36,7 @@ const COLOR: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const SAMPLES: u32 = 4;
 const LOOSE_MIP_LIMIT: f32 = 2.0;
 const SORT_LIMIT: usize = 400_000;
+const SORT_STEP: usize = 16_384;
 const THUMBNAIL_SAMPLES: u32 = 8;
 const GUI_FRONT: ([[f32; 4]; 2], f32) = ([[-0.2006, 0.9749, 0.0969, 0.6422], [-0.2209, 0.1706, 0.9603, 0.5997]], 0.3968);
 const GUI_SIDE: ([[f32; 4]; 2], f32) = ([[-0.1046, 0.9761, 0.1904, 0.5943], [-0.9317, 0.2644, -0.2488, 0.5992]], 0.4001);
@@ -47,6 +49,7 @@ const FLAG_UNLIT: u32 = 32;
 const FLAG_SPECULAR_GLOSSINESS: u32 = 64;
 const FLAG_MASK: u32 = 128;
 const FLAG_BLEND: u32 = 256;
+const FLAG_PAIRED: u32 = 512;
 const SOLID_FROM: f32 = 0.98;
 
 #[repr(C)]
@@ -232,12 +235,17 @@ struct Surface {
 }
 
 struct Sorted {
-    triangles: Vec<[u32; 3]>,
+    pieces: Vec<SortedPiece>,
     centers: Vec<Vec3>,
-    materials: Vec<(u32, usize)>,
-    buffer: ID3D11Buffer,
-    runs: Vec<(u32, u32, usize)>,
+    buffer: Option<ID3D11Buffer>,
+    runs: Vec<(u32, u32)>,
     from: Option<Vec3>,
+}
+
+struct SortedPiece {
+    end: u32,
+    material: u32,
+    indices: Indices,
 }
 
 pub struct Model {
@@ -298,13 +306,15 @@ impl Ground {
     }
 }
 
+struct Drawing {
+    view: ID3D11RenderTargetView,
+    image: ID3D11ShaderResourceView,
+    depth: ID3D11DepthStencilView,
+}
+
 struct Targets {
     size: (u32, u32),
-    multi: ID3D11Texture2D,
-    multi_view: ID3D11RenderTargetView,
-    depth_view: ID3D11DepthStencilView,
-    single: ID3D11Texture2D,
-    single_view: ID3D11ShaderResourceView,
+    drawing: Option<Drawing>,
     total_view: ID3D11RenderTargetView,
     total_image: ID3D11ShaderResourceView,
 }
@@ -327,7 +337,7 @@ pub struct Renderer {
     ps_floor: ID3D11PixelShader,
     ps_bands: ID3D11PixelShader,
     ps_blur: ID3D11PixelShader,
-    ps_copy: ID3D11PixelShader,
+    ps_average: ID3D11PixelShader,
     ps_picture: ID3D11PixelShader,
     ps_present: ID3D11PixelShader,
     ps_raw: ID3D11PixelShader,
@@ -436,14 +446,21 @@ pub fn texture_limit(size: u32) -> u32 {
     (size * 4).next_power_of_two().max(1024)
 }
 
-pub fn upload_texture(device: &ID3D11Device, pixels: &Pixels, srgb: bool) -> Result<ID3D11ShaderResourceView> {
-    let levels = 32 - pixels.width.max(pixels.height).leading_zeros();
+pub fn upload_textures(device: &ID3D11Device, pictures: &[&Pixels], texture: &Texture) -> Result<Vec<ID3D11ShaderResourceView>> {
+    let Pixels { width, height, .. } = *pictures[0];
+    let levels = 32 - width.max(height).leading_zeros();
+    let texels = |from: usize, count: usize| pictures.iter().map(|pixels| pixels.rgba.as_chunks::<4>().0.iter().flat_map(|texel| &texel[from..from + count]).copied().collect::<Vec<u8>>().into()).collect();
+    let (format, size, bytes): (_, u32, Vec<Cow<[u8]>>) = match texture.channels {
+        Channels::All => (if texture.srgb { DXGI_FORMAT_R8G8B8A8_UNORM_SRGB } else { DXGI_FORMAT_R8G8B8A8_UNORM }, 4, pictures.iter().map(|pixels| pixels.rgba.as_slice().into()).collect()),
+        Channels::GreenBlue => (DXGI_FORMAT_R8G8_UNORM, 2, texels(1, 2)),
+        Channels::Red => (DXGI_FORMAT_R8_UNORM, 1, texels(0, 1)),
+    };
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: pixels.width,
-        Height: pixels.height,
+        Width: width,
+        Height: height,
         MipLevels: levels,
-        ArraySize: 1,
-        Format: if srgb { DXGI_FORMAT_R8G8B8A8_UNORM_SRGB } else { DXGI_FORMAT_R8G8B8A8_UNORM },
+        ArraySize: pictures.len() as u32,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
@@ -451,28 +468,42 @@ pub fn upload_texture(device: &ID3D11Device, pixels: &Pixels, srgb: bool) -> Res
         ..Default::default()
     };
     // every level needs data, and GenerateMips replaces all but the first
-    let data = vec![D3D11_SUBRESOURCE_DATA { pSysMem: pixels.rgba.as_ptr() as *const c_void, SysMemPitch: pixels.width * 4, SysMemSlicePitch: 0 }; levels as usize];
-    let (mut texture, mut view) = (None, None);
-    unsafe {
-        device.CreateTexture2D(&desc, Some(data.as_ptr()), Some(&mut texture))?;
-        device.CreateShaderResourceView(&made(texture)?, None, Some(&mut view))?;
-    }
-    made(view)
+    let data: Vec<D3D11_SUBRESOURCE_DATA> = bytes.iter().flat_map(|bytes| (0..levels).map(|_| D3D11_SUBRESOURCE_DATA { pSysMem: bytes.as_ptr() as *const c_void, SysMemPitch: width * size, SysMemSlicePitch: 0 })).collect();
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, Some(data.as_ptr()), Some(&mut texture))? };
+    let texture = made(texture)?;
+    let slice = |slice: u32| {
+        let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D11_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: levels, FirstArraySlice: slice, ArraySize: 1 } },
+        };
+        let mut view = None;
+        unsafe { device.CreateShaderResourceView(&texture, Some(&desc), Some(&mut view))? };
+        made(view)
+    };
+    (0..desc.ArraySize).map(slice).collect()
 }
 
 fn texture_views(gpu: &Gpu, scene: &mut Scene, limit: u32) -> Result<Vec<Option<ID3D11ShaderResourceView>>> {
     let mut views = std::mem::take(&mut scene.views);
-    for (texture, view) in scene.textures.iter().zip(&mut views) {
-        if view.is_none()
-            && let Some(pixels) = &scene.images[texture.image]
-        {
-            let small = if texture.sampling.nearest { None } else { pixels.shrunk(limit) };
-            *view = Some(upload_texture(&gpu.device, small.as_ref().unwrap_or(pixels), texture.srgb).context("the model's textures do not fit on the graphics card")?);
-        }
-        if let Some(view) = view {
-            unsafe { gpu.context.GenerateMips(&*view) };
+    let mut alike: BTreeMap<_, Vec<(usize, &Pixels)>> = BTreeMap::new();
+    let upload = |pictures: &[&Pixels], texture: &Texture| upload_textures(&gpu.device, pictures, texture).context("the model's textures do not fit on the graphics card");
+    for (index, (texture, view)) in scene.textures.iter().zip(&mut views).enumerate() {
+        let Some(pixels) = scene.images[texture.image].as_ref().filter(|_| view.is_none()) else { continue };
+        if pixels.small() {
+            alike.entry((pixels.width, pixels.height, texture.srgb, texture.channels)).or_default().push((index, pixels));
+        } else {
+            let less = if texture.sampling.nearest { None } else { pixels.shrunk(limit) };
+            *view = Some(upload(&[less.as_ref().unwrap_or(pixels)], texture)?.remove(0));
         }
     }
+    for group in alike.values().flat_map(|group| group.chunks(D3D11_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION as usize)) {
+        let pictures: Vec<&Pixels> = group.iter().map(|(_, pixels)| *pixels).collect();
+        let made = upload(&pictures, &scene.textures[group[0].0])?;
+        group.iter().zip(made).for_each(|((index, _), view)| views[*index] = Some(view));
+    }
+    views.iter().flatten().for_each(|view| unsafe { gpu.context.GenerateMips(view) });
     scene.images = Vec::new();
     Ok(views)
 }
@@ -489,7 +520,10 @@ fn surfaces(gpu: &Gpu, scene: &Scene, views: &[Option<ID3D11ShaderResourceView>]
         .iter()
         .map(|material| {
             let texture = |slot: usize| material.textures[slot].map(|slot| slot.texture);
-            let row = material_row(material);
+            let mut row = material_row(material);
+            if material.textures[SURFACE].is_some_and(|slot| scene.textures[slot.texture].channels == Channels::GreenBlue) {
+                row.flags |= FLAG_PAIRED;
+            }
             let constants = if material.flipbook.is_empty() {
                 gpu.buffer(bytes_of(&[row]), D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_IMMUTABLE)?
             } else {
@@ -515,7 +549,7 @@ fn surfaces(gpu: &Gpu, scene: &Scene, views: &[Option<ID3D11ShaderResourceView>]
         .collect()
 }
 
-fn upload_geometry(gpu: &Gpu, scene: &mut Scene) -> Result<([Option<ID3D11Buffer>; STREAMS], ID3D11Buffer)> {
+fn upload_geometry(gpu: &Gpu, scene: &mut Scene, mut sorted: Option<&mut Sorted>) -> Result<([Option<ID3D11Buffer>; STREAMS], ID3D11Buffer)> {
     let mut pieces = std::mem::take(&mut scene.pieces);
     let mut streams = [const { None }; STREAMS];
     let mut uploads = gpu.uploads()?;
@@ -535,6 +569,12 @@ fn upload_geometry(gpu: &Gpu, scene: &mut Scene) -> Result<([Option<ID3D11Buffer
     let indices = gpu.empty(scene.index_bytes, D3D11_BIND_INDEX_BUFFER)?;
     for piece in pieces {
         uploads.place(&indices, piece.index_start, piece.indices.bytes())?;
+        if let Some(sorted) = &mut sorted
+            && sorts(scene, &piece)
+        {
+            let start = sorted.pieces.last().map_or(0, |piece| piece.end);
+            sorted.pieces.push(SortedPiece { end: start + piece.indices.len() as u32 / 3, material: scene.batches[piece.batch].material as u32, indices: piece.indices });
+        }
     }
     Ok((streams, indices))
 }
@@ -585,8 +625,8 @@ impl Model {
         let views = texture_views(gpu, scene, quality.texture_limit)?;
         let surfaces = surfaces(gpu, scene, &views)?;
 
-        let sorted = Sorted::new(gpu, scene)?;
-        let (streams, indices) = upload_geometry(gpu, scene)?;
+        let mut sorted = Sorted::new(scene);
+        let (streams, indices) = upload_geometry(gpu, scene, sorted.as_mut())?;
 
         let mut joint_starts = Vec::new();
         let mut joint_count = 0u32;
@@ -734,43 +774,67 @@ impl Model {
 }
 
 impl Sorted {
-    fn new(gpu: &Gpu, scene: &Scene) -> Result<Option<Self>> {
-        let pieces = || scene.pieces.iter().map(|piece| (piece, &scene.batches[piece.batch])).filter(|(_, batch)| batch_sorts(batch, scene.materials[batch.material].alpha));
-        let count = pieces().map(|(piece, _)| piece.indices.len() / 3).sum();
-        let mut triangles = Vec::with_capacity(count);
-        let mut materials = Vec::new();
-        let mut centers = Vec::with_capacity(count);
-        for (piece, batch) in pieces() {
+    fn new(scene: &Scene) -> Option<Self> {
+        let pieces = || scene.pieces.iter().filter(|piece| sorts(scene, piece));
+        let mut centers = Vec::with_capacity(pieces().map(|piece| piece.indices.len() / 3).sum());
+        for piece in pieces() {
             let point = |index: &u32| Vec3::from(piece.positions[(index - piece.first) as usize]);
-            triangles.extend(piece.indices.triangles());
             centers.extend(piece.indices.triangles().map(|triangle| triangle.iter().map(point).sum::<Vec3>() / 3.0));
-            materials.push((triangles.len() as u32, batch.material));
         }
-        if triangles.is_empty() {
-            return Ok(None);
+        if centers.is_empty() {
+            return None;
         }
-        let buffer = gpu.dynamic(triangles.len() * 12, D3D11_BIND_INDEX_BUFFER, 0)?;
-        Ok(Some(Self { triangles, centers, materials, buffer, runs: Vec::new(), from: None }))
+        Some(Self { pieces: Vec::new(), centers, buffer: None, runs: Vec::new(), from: None })
+    }
+
+    fn piece(&self, triangle: u32) -> (&SortedPiece, usize) {
+        let at = self.pieces.partition_point(|piece| piece.end <= triangle);
+        let start = if at == 0 { 0 } else { self.pieces[at - 1].end };
+        (&self.pieces[at], (triangle - start) as usize)
     }
 
     fn sort(&mut self, gpu: &Gpu, eye: Vec3, settled: bool) -> Result<()> {
-        if self.from == Some(eye) || (self.from.is_some() && !settled && self.triangles.len() > SORT_LIMIT) {
+        if self.from == Some(eye) || (self.from.is_some() && !settled && self.centers.len() > SORT_LIMIT) {
             return Ok(());
         }
         let mut order: Vec<(u32, u32)> = self.centers.par_iter().enumerate().map(|(index, center)| (!center.distance_squared(eye).to_bits(), index as u32)).collect();
         order.par_sort_unstable();
-        gpu.fill(&self.buffer, order.iter().map(|(_, index)| self.triangles[*index as usize]))?;
-        self.runs.clear();
-        for (at, (_, index)) in order.iter().enumerate() {
-            let material = self.materials[self.materials.partition_point(|(end, _)| end <= index)].1;
-            match self.runs.last_mut().filter(|run| run.2 == material) {
-                Some(run) => run.1 += 3,
-                None => self.runs.push((at as u32 * 3, 3, material)),
+        let mut runs = std::mem::take(&mut self.runs);
+        runs.clear();
+        let buffer = match self.buffer.take() {
+            Some(buffer) => buffer,
+            None => gpu.empty(order.len() * 12, D3D11_BIND_INDEX_BUFFER)?,
+        };
+        let mut uploads = gpu.uploads()?;
+        let mut triangles = Vec::with_capacity(SORT_STEP);
+        for (step, part) in order.chunks(SORT_STEP).enumerate() {
+            triangles.clear();
+            for (_, index) in part {
+                let (piece, at) = self.piece(*index);
+                triangles.push(piece.indices.triangle(at));
+                let end = ((step * SORT_STEP + triangles.len()) * 3) as u32;
+                match runs.last_mut().filter(|(_, material)| *material == piece.material) {
+                    Some(run) => run.0 = end,
+                    None => runs.push((end, piece.material)),
+                }
+            }
+            let (at, bytes) = (step * SORT_STEP * 12, bytes_of(&triangles));
+            if settled {
+                uploads.place(&buffer, at, bytes)?;
+            } else {
+                gpu.place(&buffer, at, bytes);
             }
         }
+        self.buffer = Some(buffer);
+        self.runs = runs;
         self.from = Some(eye);
         Ok(())
     }
+}
+
+fn sorts(scene: &Scene, piece: &Geometry) -> bool {
+    let batch = &scene.batches[piece.batch];
+    batch_sorts(batch, scene.materials[batch.material].alpha)
 }
 
 fn batch_sorts(batch: &Batch, alpha: Alpha) -> bool {
@@ -911,7 +975,7 @@ impl Renderer {
             ps_floor: pixel(shader!("ps_floor"))?,
             ps_bands: pixel(shader!("ps_bands"))?,
             ps_blur: pixel(shader!("ps_blur"))?,
-            ps_copy: pixel(shader!("ps_copy"))?,
+            ps_average: pixel(shader!("ps_average"))?,
             ps_picture: pixel(shader!("ps_picture"))?,
             ps_present: pixel(shader!("ps_present"))?,
             ps_raw: pixel(shader!("ps_raw"))?,
@@ -993,21 +1057,30 @@ impl Renderer {
         self.targets = None;
         let gpu = &self.gpu;
         let (width, height) = size;
-        let multi = gpu.target(width, height, COLOR, SAMPLES, D3D11_BIND_RENDER_TARGET)?;
-        let depth = gpu.target(width, height, DXGI_FORMAT_D32_FLOAT, SAMPLES, D3D11_BIND_DEPTH_STENCIL)?;
-        let single = gpu.target(width, height, COLOR, 1, D3D11_BIND_SHADER_RESOURCE)?;
         let total = gpu.target(width, height, COLOR, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET)?;
         self.targets = Some(Targets {
             size,
-            multi_view: gpu.render_view(&multi)?,
-            depth_view: gpu.depth_view(&depth, None)?,
-            single_view: gpu.view(&single.cast()?, None)?,
+            drawing: None,
             total_view: gpu.render_view(&total)?,
             total_image: gpu.view(&total.cast()?, None)?,
-            multi,
-            single,
         });
         Ok(())
+    }
+
+    fn drawing(&mut self, size: (u32, u32)) -> Result<Drawing> {
+        self.ensure_targets(size)?;
+        if let Some(drawing) = self.targets.as_mut().and_then(|targets| targets.drawing.take()) {
+            return Ok(drawing);
+        }
+        let color = self.gpu.target(size.0, size.1, COLOR, SAMPLES, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)?;
+        let depth = self.gpu.target(size.0, size.1, DXGI_FORMAT_D32_FLOAT, SAMPLES, D3D11_BIND_DEPTH_STENCIL)?;
+        Ok(Drawing { view: self.gpu.render_view(&color)?, image: self.gpu.view(&color.cast()?, None)?, depth: self.gpu.depth_view(&depth, None)? })
+    }
+
+    pub fn rest(&mut self) {
+        if let Some(targets) = &mut self.targets {
+            targets.drawing = None;
+        }
     }
 
     fn bind_model(&self, model: &Model, shadow_pass: bool) {
@@ -1259,7 +1332,7 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, model: &mut Model, view: &View, options: &Options, sample: u32, size: (u32, u32)) -> Result<()> {
-        self.ensure_targets(size)?;
+        let drawing = self.drawing(size)?;
         self.invert = options.invert;
         let grid = model.layout(size, options.label);
         let pixels = grid.iter().flatten().next().map_or(Vec2::new(size.0 as f32, size.1 as f32), |cell| Vec2::splat(cell.side.max(1.0)));
@@ -1272,9 +1345,9 @@ impl Renderer {
         let targets = self.targets.as_ref().context("no render targets")?;
         let context = &self.gpu.context;
         unsafe {
-            context.ClearRenderTargetView(&targets.multi_view, &[0.0; 4]);
-            context.ClearDepthStencilView(&targets.depth_view, D3D11_CLEAR_DEPTH.0, 0.0, 0);
-            context.OMSetRenderTargets(Some(&[Some(targets.multi_view.clone())]), &targets.depth_view);
+            context.ClearRenderTargetView(&drawing.view, &[0.0; 4]);
+            context.ClearDepthStencilView(&drawing.depth, D3D11_CLEAR_DEPTH.0, 0.0, 0);
+            context.OMSetRenderTargets(Some(&[Some(drawing.view.clone())]), &drawing.depth);
             context.OMSetBlendState(None, None, u32::MAX);
             context.OMSetDepthStencilState(&self.depth_write, 0);
         }
@@ -1308,12 +1381,14 @@ impl Renderer {
         self.set_viewport(size.0, size.1);
 
         unsafe {
-            context.ResolveSubresource(&targets.single, 0, &targets.multi, 0, COLOR);
             let share = 1.0 / (sample + 1) as f32;
             context.OMSetRenderTargets(Some(&[Some(targets.total_view.clone())]), None);
             context.OMSetBlendState(&self.blend_average, Some(&[share; 4]), u32::MAX);
         }
-        self.draw_screen(&self.ps_copy, &targets.single_view);
+        self.draw_screen(&self.ps_average, 13, &drawing.image);
+        if let Some(targets) = &mut self.targets {
+            targets.drawing = Some(drawing);
+        }
         Ok(())
     }
 
@@ -1328,7 +1403,7 @@ impl Renderer {
             context.PSSetConstantBuffers(6, Some(&[Some(self.painting.clone())]));
         }
         self.set_viewport(size.0, size.1);
-        self.draw_screen(&self.ps_picture, &canvas.view);
+        self.draw_screen(&self.ps_picture, 7, &canvas.view);
         Ok(())
     }
 
@@ -1375,10 +1450,12 @@ impl Renderer {
         unsafe { context.PSSetShader(&self.ps_model, None) };
         if let Some(sorted) = &model.sorted {
             let mut bound = None;
-            unsafe { context.IASetIndexBuffer(&sorted.buffer, DXGI_FORMAT_R32_UINT, 0) };
-            for (first, count, material) in &sorted.runs {
-                let surface = &model.surfaces[*material];
-                if !self.aim(model, grid, *material) {
+            unsafe { context.IASetIndexBuffer(sorted.buffer.as_ref(), DXGI_FORMAT_R32_UINT, 0) };
+            let mut next = 0;
+            for (end, material) in &sorted.runs {
+                let first = std::mem::replace(&mut next, *end);
+                let surface = &model.surfaces[*material as usize];
+                if !self.aim(model, grid, *material as usize) {
                     continue;
                 }
                 if bound.replace(part(surface)) != Some(part(surface)) {
@@ -1387,7 +1464,7 @@ impl Renderer {
                 self.bind_surface(surface);
                 unsafe {
                     context.RSSetState(self.cull(surface.double_sided, false));
-                    context.DrawIndexed(*count, *first, 0);
+                    context.DrawIndexed(end - first, first, 0);
                 }
             }
             self.bind_indices(model, false);
@@ -1428,7 +1505,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn draw_screen(&self, shader: &ID3D11PixelShader, image: &ID3D11ShaderResourceView) {
+    fn draw_screen(&self, shader: &ID3D11PixelShader, slot: u32, image: &ID3D11ShaderResourceView) {
         let context = &self.gpu.context;
         unsafe {
             context.OMSetDepthStencilState(&self.depth_none, 0);
@@ -1437,9 +1514,9 @@ impl Renderer {
             context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(&self.vs_screen, None);
             context.PSSetShader(shader, None);
-            context.PSSetShaderResources(7, Some(&[Some(image.clone())]));
+            context.PSSetShaderResources(slot, Some(&[Some(image.clone())]));
             context.Draw(3, 0);
-            context.PSSetShaderResources(7, Some(&[None]));
+            context.PSSetShaderResources(slot, Some(&[None]));
         }
     }
 
@@ -1454,7 +1531,7 @@ impl Renderer {
             context.PSSetConstantBuffers(4, Some(&[Some(self.screen.clone())]));
         }
         self.set_viewport(targets.size.0, targets.size.1);
-        self.draw_screen(&self.ps_present, &targets.total_image);
+        self.draw_screen(&self.ps_present, 7, &targets.total_image);
         Ok(())
     }
 
@@ -1470,7 +1547,7 @@ impl Renderer {
                     self.gpu.context.OMSetBlendState(None, None, u32::MAX);
                 }
                 self.set_viewport(targets.size.0, targets.size.1);
-                self.draw_screen(&self.ps_raw, &targets.total_image);
+                self.draw_screen(&self.ps_raw, 7, &targets.total_image);
             }
         }
         unsafe { self.gpu.context.OMSetRenderTargets(None, None) };
@@ -1567,7 +1644,7 @@ mod tests {
             shader!("ps_floor"),
             shader!("ps_bands"),
             shader!("ps_blur"),
-            shader!("ps_copy"),
+            shader!("ps_average"),
             shader!("ps_picture"),
             shader!("ps_present"),
             shader!("ps_raw"),

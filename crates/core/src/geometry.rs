@@ -1,5 +1,6 @@
-use bytemuck::{NoUninit, cast_slice};
+use bytemuck::{NoUninit, cast_slice, cast_slice_mut};
 use glam::{Vec2, Vec3};
+use std::ops::{Deref, DerefMut};
 
 const NARROW: usize = u16::MAX as usize;
 const SHORT: usize = 3 << 12;
@@ -83,14 +84,49 @@ impl Span {
     }
 }
 
+#[derive(Default)]
+pub struct Halves {
+    words: Vec<u32>,
+    count: usize,
+}
+
+impl Halves {
+    fn pack(mut words: Vec<u32>, spans: &[Span]) -> Self {
+        let count = words.len();
+        for span in spans {
+            for at in span.first as usize..(span.first + span.count) as usize {
+                let value = (words[at] - span.base) as u16;
+                cast_slice_mut::<u32, u16>(&mut words)[at] = value;
+            }
+        }
+        words.truncate(count.div_ceil(2));
+        words.shrink_to_fit();
+        Self { words, count }
+    }
+}
+
+impl Deref for Halves {
+    type Target = [u16];
+
+    fn deref(&self) -> &[u16] {
+        &cast_slice(&self.words)[..self.count]
+    }
+}
+
+impl DerefMut for Halves {
+    fn deref_mut(&mut self) -> &mut [u16] {
+        &mut cast_slice_mut(&mut self.words)[..self.count]
+    }
+}
+
 pub enum Indices {
-    Narrow(Vec<u16>, Vec<Span>),
+    Narrow(Halves, Vec<Span>),
     Wide(Vec<u32>),
 }
 
 impl Default for Indices {
     fn default() -> Self {
-        Self::Narrow(Vec::new(), Vec::new())
+        Self::Narrow(Halves::default(), Vec::new())
     }
 }
 
@@ -127,11 +163,7 @@ impl Indices {
                 None => return Self::Wide(indices),
             },
         };
-        let mut narrow = Vec::with_capacity(indices.len());
-        for span in &spans {
-            narrow.extend(indices[span.first as usize..(span.first + span.count) as usize].iter().map(|index| (index - span.base) as u16));
-        }
-        Self::Narrow(narrow, spans)
+        Self::Narrow(Halves::pack(indices, &spans), spans)
     }
 
     pub fn len(&self) -> usize {
@@ -191,6 +223,17 @@ impl Indices {
         match self {
             Self::Narrow(_, spans) => spans.iter().map(|span| Span { first: (start / 2) as u32 + span.first, ..*span }).collect(),
             Self::Wide(indices) => vec![Span { first: (start / 4) as u32, count: indices.len() as u32, base: 0, wide: true }],
+        }
+    }
+
+    pub fn triangle(&self, at: usize) -> [u32; 3] {
+        let first = at * 3;
+        match self {
+            Self::Narrow(indices, spans) => {
+                let base = spans[spans.partition_point(|span| span.first as usize <= first) - 1].base;
+                [0, 1, 2].map(|corner| indices[first + corner] as u32 + base)
+            }
+            Self::Wide(indices) => [0, 1, 2].map(|corner| indices[first + corner]),
         }
     }
 
@@ -271,6 +314,7 @@ mod tests {
             let kept = Indices::new(list.clone(), 3, count);
             assert!(kept.iter().eq(list.iter().copied()), "{count}");
             assert!(kept.triangles().flatten().eq(list.iter().copied()), "{count}");
+            assert!((0..list.len() / 3).all(|at| kept.triangle(at) == list[at * 3..at * 3 + 3]), "{count}");
             assert_eq!(kept.len(), list.len());
             match kept {
                 Indices::Narrow(_, found) => assert!(narrow && found.len() == spans, "{count} {}", found.len()),

@@ -6,6 +6,7 @@ use bytemuck::{NoUninit, cast_slice};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
+use std::any::Any;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::{Deref, Range};
@@ -325,10 +326,15 @@ pub enum GuiLight {
 pub const PACKED: u32 = u32::MAX;
 
 pub trait Rows: Send + Sync {
+    fn any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
     fn bytes(&self) -> &[u8];
 }
 
 impl<T: NoUninit + Send + Sync> Rows for Vec<T> {
+    fn any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+
     fn bytes(&self) -> &[u8] {
         cast_slice(self)
     }
@@ -591,6 +597,16 @@ impl File {
         {
             held.rows.lock().unwrap_or_else(PoisonError::into_inner).take();
         }
+    }
+
+    pub fn own<T: NoUninit + Send + Sync>(&self, accessor: usize) -> Option<Vec<T>> {
+        let known = self.document.accessors.get(accessor).filter(|accessor| accessor.byte_offset == 0 && accessor.sparse.is_none())?;
+        let held = self.view_of(accessor).filter(|held| held.users.load(Ordering::Acquire) == 1)?;
+        let mut rows = held.rows.lock().unwrap_or_else(PoisonError::into_inner);
+        let list = rows.as_ref()?.clone().any().downcast::<Vec<T>>().ok().filter(|list| list.len() == known.count)?;
+        *rows = None;
+        held.users.store(0, Ordering::Release);
+        Arc::try_unwrap(list).ok()
     }
 
     fn unpack_view(&self, packed: &Value) -> Result<Vec<u8>> {

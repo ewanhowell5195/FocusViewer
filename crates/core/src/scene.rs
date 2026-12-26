@@ -3,7 +3,7 @@ use crate::formats;
 use crate::geometry::{Geometry, Indices, Kind, SkinVertex, Span, pack, quantize, unpack};
 use crate::gltf::{self, DracoMesh, File, GuiLight, Primitive, TextureInfo};
 use crate::image::{Budget, Coverage, Pixels};
-use crate::render::{texture_limit, upload_texture};
+use crate::render::{texture_limit, upload_textures};
 use crate::rig::{Pose, Rig};
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
@@ -119,10 +119,18 @@ pub struct Sampling {
     pub wrap: [Wrap; 2],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Channels {
+    All,
+    GreenBlue,
+    Red,
+}
+
 pub struct Texture {
     pub image: usize,
     pub srgb: bool,
     pub sampling: Sampling,
+    pub channels: Channels,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -295,6 +303,14 @@ impl Reader<'_> {
         Ok(out)
     }
 
+    fn refit<const N: usize>(&self, name: &str, blank: [f32; N], mut make: impl FnMut(usize, [f32; N]) -> [f32; N]) -> Result<Vec<[f32; N]>> {
+        let accessor = self.primitive.attributes.get(name).filter(|_| self.slots.is_none() && self.draco.is_none());
+        let Some(mut rows) = accessor.and_then(|accessor| self.file.own::<[f32; N]>(*accessor)) else { return self.read(name, blank, make) };
+        rows.resize(self.count, blank);
+        rows.iter_mut().enumerate().for_each(|(at, row)| *row = make(at, *row));
+        Ok(rows)
+    }
+
     fn skip(&self, name: &str) {
         self.primitive.attributes.get(name).into_iter().for_each(|accessor| self.file.finish(*accessor));
     }
@@ -432,10 +448,14 @@ fn build_piece(file: &File, instance: &Instance, draco: Option<&DracoMesh>, rig:
     let source = match (draco, primitive.indices) {
         (Some(mesh), _) => mesh.indices(),
         (None, Some(accessor)) => {
-            let mut indices = vec![0; file.count(accessor)?];
-            file.each_uint::<1>(accessor, |at, [index]| indices[at] = index)?;
-            file.finish(accessor);
-            indices
+            if let Some(indices) = file.own(accessor) {
+                indices
+            } else {
+                let mut indices = vec![0; file.count(accessor)?];
+                file.each_uint::<1>(accessor, |at, [index]| indices[at] = index)?;
+                file.finish(accessor);
+                indices
+            }
         }
         (None, None) => (0..count as u32).collect(),
     };
@@ -500,8 +520,14 @@ fn build_piece(file: &File, instance: &Instance, draco: Option<&DracoMesh>, rig:
     let steady = cofactor(&baking(0));
     let turning = |at: usize| if still && !skin.is_empty() { cofactor(&posing(at)) } else { steady };
 
+    let turned = skin_index.is_none() && whole.determinant() < 0.0;
+    if turned && still && topology == Topology::Triangles {
+        indices.as_chunks_mut::<3>().0.iter_mut().for_each(|triangle| triangle.swap(1, 2));
+    }
+    let indices = Indices::new(indices, group, count);
+
     let mut posed = vec![[0.0; 3]; if still { 0 } else { count }];
-    let positions = reader.read::<3, _>("POSITION", [0.0; 3], |at, row| {
+    let positions = reader.refit::<3>("POSITION", [0.0; 3], |at, row| {
         let blended = blend(row, at, false);
         if still {
             return posing(at).transform_point3(blended).to_array();
@@ -522,18 +548,14 @@ fn build_piece(file: &File, instance: &Instance, draco: Option<&DracoMesh>, rig:
             }
         })?;
     }
-    let uvs = if needs.uv { reader.read::<2, _>("TEXCOORD_0", [0.0; 2], |_, uv| uv)? } else { Vec::new() };
-    let second_uvs = if needs.second_uv { reader.read::<2, _>("TEXCOORD_1", [0.0; 2], |_, uv| uv)? } else { Vec::new() };
+    let uvs = if needs.uv { reader.refit::<2>("TEXCOORD_0", [0.0; 2], |_, uv| uv)? } else { Vec::new() };
+    let second_uvs = if needs.second_uv { reader.refit::<2>("TEXCOORD_1", [0.0; 2], |_, uv| uv)? } else { Vec::new() };
     let mut colors = reader.read::<4, _>("COLOR_0", [u16::MAX; 4], |_, color| color.map(quantize))?;
     let see_through = colors.iter().any(|color| color[3] < 65000);
     if colors.iter().all(|color| *color == [u16::MAX; 4]) {
         colors = Vec::new();
     }
 
-    let turned = skin_index.is_none() && whole.determinant() < 0.0;
-    if turned && still && topology == Topology::Triangles {
-        indices.as_chunks_mut::<3>().0.iter_mut().for_each(|triangle| triangle.swap(1, 2));
-    }
     let mut kept = Vec::new();
     if morphing {
         if normals.is_empty() && targets.iter().any(|(_, normals)| !normals.is_empty()) {
@@ -547,7 +569,7 @@ fn build_piece(file: &File, instance: &Instance, draco: Option<&DracoMesh>, rig:
         }
     }
     let skin = if still { Vec::new() } else { skin };
-    let geometry = Geometry { count, positions, normals, tangents, uvs, second_uvs, colors, skin, indices: Indices::new(indices, group, count), ..Default::default() };
+    let geometry = Geometry { count, positions, normals, tangents, uvs, second_uvs, colors, skin, indices, ..Default::default() };
     Ok(Piece { material, topology, motion, mirrored: turned && !still, geometry, targets: kept, node: instance.node, posed, see_through, grounded: false })
 }
 
@@ -642,7 +664,7 @@ impl Textures<'_> {
         ensure!(image < document.images.len(), "image {image} is missing");
         let sampling = sampling(source.sampler.and_then(|index| document.samplers.get(index)).copied().unwrap_or_default());
         let texture = *self.known.entry((image, srgb, sampling)).or_insert_with(|| {
-            self.list.push(Texture { image, srgb, sampling });
+            self.list.push(Texture { image, srgb, sampling, channels: Channels::All });
             self.list.len() - 1
         });
         let (rows, set) = texture_rows(info);
@@ -716,6 +738,22 @@ fn load_material(source: &gltf::Material, textures: &mut Textures) -> Result<Mat
     material.textures[OCCLUSION] = textures.add(source.occlusion_texture.as_ref(), false)?;
     material.textures[EMISSIVE] = textures.add(source.emissive_texture.as_ref(), true)?;
     Ok(material)
+}
+
+fn settle_channels(textures: &mut [Texture], materials: &[Material]) {
+    let mut read: Vec<Vec<Channels>> = vec![Vec::new(); textures.len()];
+    for material in materials {
+        for (slot, texture) in material.textures.iter().enumerate().filter_map(|(slot, texture)| Some((slot, texture.as_ref()?))) {
+            read[texture.texture].push(match slot {
+                SURFACE if !material.specular_glossiness => Channels::GreenBlue,
+                OCCLUSION => Channels::Red,
+                _ => Channels::All,
+            });
+        }
+    }
+    for (texture, read) in textures.iter_mut().zip(read) {
+        texture.channels = read.first().copied().filter(|first| read.iter().all(|channels| channels == first)).unwrap_or(Channels::All);
+    }
 }
 
 fn unsettled(material: &Material) -> bool {
@@ -881,7 +919,8 @@ impl Scene {
         let mut textures = Textures { file: &file, list: Vec::new(), known: HashMap::new() };
         let mut materials = file.document.materials.iter().map(|material| load_material(material, &mut textures)).collect::<Result<Vec<_>>>()?;
         materials.push(load_material(&gltf::Material::default(), &mut textures)?);
-        let textures = textures.list;
+        let mut textures = textures.list;
+        settle_channels(&mut textures, &materials);
 
         let needs: Vec<Needs> = materials.iter().map(Needs::of).collect();
         let (pieces, images) = rayon::join(|| Self::load_pieces(&file, &rig, &needs), || Self::load_images(&file, &textures, &materials, &load));
@@ -981,7 +1020,8 @@ impl Scene {
             let limit = load.thumbnail.map(texture_limit).filter(|_| uses[index].iter().all(|(_, texture)| !texture.sampling.nearest));
             let (pixels, coverage) = file.image(index, limit, &share)?;
             let coverage = coverage.or_else(|| unsure[index].then(|| pixels.coverage()));
-            let views = load.device.and_then(|device| device()).and_then(|device| uses[index].iter().map(|(texture, used)| Ok((*texture, upload_texture(&device, &pixels, used.srgb)?))).collect::<Result<Vec<_>>>().ok());
+            let device = load.device.filter(|_| !pixels.small()).and_then(|device| device());
+            let views = device.and_then(|device| uses[index].iter().map(|(texture, used)| Ok((*texture, upload_textures(&device, &[&pixels], used)?.remove(0)))).collect::<Result<Vec<_>>>().ok());
             let pixels = if views.is_some() { None } else { Some(pixels) };
             Ok(Loaded { pixels, coverage, views: views.unwrap_or_default() })
         };

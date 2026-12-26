@@ -7,6 +7,7 @@ static const uint FLAG_UNLIT = 32;
 static const uint FLAG_SPECULAR_GLOSSINESS = 64;
 static const uint FLAG_MASK = 128;
 static const uint FLAG_BLEND = 256;
+static const uint FLAG_PAIRED = 512;
 static const uint PART_SOLID = 1;
 static const uint PART_CLEAR = 2;
 static const float PI = 3.14159265;
@@ -93,15 +94,16 @@ cbuffer Painting : register(b6) {
   float paintingBlend;
 };
 
-Texture2D baseMap : register(t0);
-Texture2D surfaceMap : register(t1);
-Texture2D normalMap : register(t2);
-Texture2D occlusionMap : register(t3);
-Texture2D emissiveMap : register(t4);
+Texture2DArray baseMap : register(t0);
+Texture2DArray surfaceMap : register(t1);
+Texture2DArray normalMap : register(t2);
+Texture2DArray occlusionMap : register(t3);
+Texture2DArray emissiveMap : register(t4);
 TextureCube<float3> environment : register(t5);
 Texture2DArray<float> shadows : register(t6);
 Texture2D<float4> image : register(t7);
 StructuredBuffer<float4x4> joints : register(t8);
+Texture2DMS<float4, 4> drawing : register(t13);
 Texture2D<float> groundLow : register(t9);
 Texture2D<float> groundHigh : register(t10);
 Texture2D<float4> groundNear : register(t11);
@@ -222,9 +224,9 @@ float3 toLinear(float3 c) {
 float4 baseAt(float4 uv) {
   if (!(flags & FLAG_BASE)) return baseColor;
   float2 at = pickUv(uv, 0, secondUv.x);
-  float4 color = baseMap.Sample(baseSampler, at);
+  float4 color = baseMap.Sample(baseSampler, float3(at, 0));
   if (frameBlend > 0) {
-    float4 next = baseMap.Sample(baseSampler, at + nextFrame);
+    float4 next = baseMap.Sample(baseSampler, float3(at + nextFrame, 0));
     color = lerp(float4(toSrgb(color.rgb), color.a), float4(toSrgb(next.rgb), next.a), frameBlend);
     color.rgb = toLinear(color.rgb);
   }
@@ -336,7 +338,7 @@ float2 environmentScale(float facing, float rough) {
 
 float3 mapNormal(Surface input, float3 normal, float3 position) {
   float2 uv = pickUv(input.uv, 2, secondUv.z);
-  float3 bump = normalMap.Sample(normalSampler, uv).xyz * 2 - 1;
+  float3 bump = normalMap.Sample(normalSampler, float3(uv, 0)).xyz * 2 - 1;
   bump.xy *= normalScale;
   float3 side, above;
   if (input.tangent.w != 0 && dot(input.tangent.xyz, input.tangent.xyz) > 0) {
@@ -372,7 +374,7 @@ float4 ps_model(Surface input, bool front : SV_IsFrontFace) : SV_Target {
     clip(base.a < cutoff ? 1 : -1);
   }
   float3 glow = emissive;
-  if (flags & FLAG_EMISSIVE) glow *= emissiveMap.Sample(emissiveSampler, pickUv(input.uv, 4, emissiveSecondUv)).rgb;
+  if (flags & FLAG_EMISSIVE) glow *= emissiveMap.Sample(emissiveSampler, float3(pickUv(input.uv, 4, emissiveSecondUv), 0)).rgb;
   if ((flags & FLAG_UNLIT) || flatLines) return float4(saturate(base.rgb + glow) * base.a, base.a);
   if (gui) {
     float3 n = dot(input.normal, input.normal) > 1e-12 ? normalize(input.normal) : float3(0, 0, 1);
@@ -401,12 +403,13 @@ float4 ps_model(Surface input, bool front : SV_IsFrontFace) : SV_Target {
   float edge = specularStrength;
   float dielectric = 1;
   if (flags & FLAG_SPECULAR_GLOSSINESS) {
-    float4 surface = flags & FLAG_SURFACE ? surfaceMap.Sample(surfaceSampler, pickUv(input.uv, 1, secondUv.y)) : 1;
+    float4 surface = flags & FLAG_SURFACE ? surfaceMap.Sample(surfaceSampler, float3(pickUv(input.uv, 1, secondUv.y), 0)) : 1;
     reflectance = f0 * surface.rgb;
     diffuse = base.rgb * (1 - max(reflectance.r, max(reflectance.g, reflectance.b)));
     rough = 1 - roughness * surface.a;
   } else {
-    float2 surface = flags & FLAG_SURFACE ? surfaceMap.Sample(surfaceSampler, pickUv(input.uv, 1, secondUv.y)).gb : 1;
+    float4 texel = flags & FLAG_SURFACE ? surfaceMap.Sample(surfaceSampler, float3(pickUv(input.uv, 1, secondUv.y), 0)) : 1;
+    float2 surface = flags & FLAG_PAIRED ? texel.rg : texel.gb;
     float metal = saturate(metallic * surface.y);
     rough = roughness * surface.x;
     diffuse = base.rgb * (1 - metal);
@@ -446,7 +449,7 @@ float4 ps_model(Surface input, bool front : SV_IsFrontFace) : SV_Target {
   float glossy = glossReached / glossOpen;
 
   float occlusion = 1;
-  if (flags & FLAG_OCCLUSION) occlusion = lerp(1, occlusionMap.Sample(occlusionSampler, pickUv(input.uv, 3, secondUv.w)).r, occlusionStrength);
+  if (flags & FLAG_OCCLUSION) occlusion = lerp(1, occlusionMap.Sample(occlusionSampler, float3(pickUv(input.uv, 3, secondUv.w), 0)).r, occlusionStrength);
   if (grounded) occlusion *= lerp(1, groundOpen(input.position), GROUND_STRENGTH);
   float3 share = lerp(1, wide, OCCLUSION_STRENGTH) * occlusion;
   float3 bounced = max(share, ((share * (2.0404 * diffuse - 0.3324) + (-4.7951 * diffuse + 0.6417)) * share + (2.7552 * diffuse + 0.6903)) * share);
@@ -545,8 +548,9 @@ float4 vs_screen(uint id : SV_VertexID) : SV_Position {
   return float4(float2((id << 1) & 2, id & 2) * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 
-float4 ps_copy(float4 at : SV_Position) : SV_Target {
-  return image.Load(int3(at.xy, 0));
+float4 ps_average(float4 at : SV_Position) : SV_Target {
+  int2 p = int2(at.xy);
+  return (drawing.Load(p, 0) + drawing.Load(p, 1) + drawing.Load(p, 2) + drawing.Load(p, 3)) / 4;
 }
 
 float4 paintingTexel(int2 at) {

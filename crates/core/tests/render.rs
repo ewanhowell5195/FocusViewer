@@ -3,7 +3,7 @@ mod render_kit;
 use focusviewer::camera::Camera;
 use focusviewer::geometry::Span;
 use focusviewer::render::{Model, Options, Quality, Wire, cells, thumbnail};
-use focusviewer::scene::{Load, Scene};
+use focusviewer::scene::{Channels, Load, Scene};
 use glam::Vec2;
 use render_kit::*;
 use serde_json::json;
@@ -897,18 +897,131 @@ fn every_way_of_storing_triangles_draws_the_same() {
 
 #[test]
 fn textures_sent_to_the_graphics_card_while_loading_look_the_same() {
-    for name in ["cutout.glb", "tex.obj", "pack/assets/minecraft/models/block/lamp.json"] {
-        let path = models().join(name);
+    let mut gltf = Gltf::default();
+    for (at, size) in [16, 200].into_iter().enumerate() {
+        let texture = gltf.image(&checks(size, [220, 40, 90]), size, size);
+        gltf.place(&Mesh::quad(1.0), textured(texture), [at as f32 * 2.0 - 1.0, 0.0, 0.0], [1.0; 3]);
+    }
+    let made = std::env::temp_dir().join(format!("focusviewer-test-early-{}.gltf", std::process::id()));
+    std::fs::write(&made, gltf.bytes()).unwrap();
+    for (path, kept) in [(models().join("cutout.glb"), None), (models().join("tex.obj"), None), (models().join("pack/assets/minecraft/models/block/lamp.json"), None), (made.clone(), Some(1))] {
+        let name = path.display();
         let shot = |early: bool| {
             let mut renderer = renderer();
             let device = renderer.gpu.device.clone();
             let give = || Some(device.clone());
             let mut scene = Scene::open_as(&path, Load { device: if early { Some(&give) } else { None }, ..Default::default() }).unwrap();
-            assert_eq!(scene.images.iter().flatten().count() == 0, early, "{name}");
+            if let Some(kept) = kept {
+                assert_eq!(scene.images.iter().flatten().count(), if early { kept } else { 2 }, "{name}");
+            }
             let mut model = upload(&mut renderer, &mut scene);
             let view = view(&model, &scene, SIZE);
             draw(&mut renderer, &mut model, &view, &PLAIN, 1, SIZE)
         };
         assert!(shot(true) == shot(false), "{name}");
     }
+    std::fs::remove_file(made).unwrap();
+}
+
+fn checks(size: u32, color: [u8; 3]) -> Vec<u8> {
+    let texel = |at: u32| if (at % size + at / size).is_multiple_of(2) { color } else { color.map(|value| value / 2) };
+    (0..size * size).flat_map(|at| texel(at).into_iter().chain([255])).collect()
+}
+
+fn textured(texture: usize) -> serde_json::Value {
+    with(unlit([1.0; 4]), json!({ "pbrMetallicRoughness": { "baseColorTexture": { "index": texture } } }))
+}
+
+fn flat_on(gltf: &Gltf, size: (u32, u32)) -> Shot {
+    let mut scene = gltf.scene();
+    let mut renderer = renderer();
+    let mut model = upload(&mut renderer, &mut scene);
+    let mut camera = Camera::start(model.center);
+    (camera.yaw, camera.pitch) = (0.0, 0.0);
+    camera.frame_round(model.center, model.radius);
+    let seen = camera.view(size.0 as f32 / size.1 as f32, model.center, model.radius);
+    draw(&mut renderer, &mut model, &seen, &PLAIN, 1, size)
+}
+
+#[test]
+fn many_small_textures_each_show_on_their_own_model() {
+    let color = |at: usize| [[230, 30, 30], [30, 230, 30], [30, 30, 230], [230, 230, 30], [30, 230, 230]][at % 5];
+    let mut gltf = Gltf::default();
+    for at in 0..10 {
+        let size = [16, 16, 32][at % 3];
+        let texture = gltf.image(&[color(at)[0], color(at)[1], color(at)[2], 255].repeat((size * size) as usize), size, size);
+        gltf.place(&Mesh::quad(0.5), textured(texture), [at as f32 - 4.5, 0.0, 0.0], [1.0; 3]);
+    }
+    let shot = flat_on(&gltf, (240, 60));
+    shot.save("small_textures");
+    let (left, _, right, _) = shot.bounds(|pixel| pixel[3] == 255).unwrap();
+    let step = (right - left) as f32 / 10.0;
+    for at in 0..10 {
+        let pixel = shot.at(left + (step * (at as f32 + 0.5)) as u32, 30);
+        assert!((0..3).all(|c| pixel[c].abs_diff(color(at)[c]) <= 2), "{at}: {pixel:?} is not {:?}", color(at));
+    }
+}
+
+#[test]
+fn surface_maps_look_the_same_when_only_some_channels_are_kept() {
+    let size = 32;
+    let maps: Vec<u8> = (0..size * size).flat_map(|at| [(at % size * 8) as u8, (at / size * 8) as u8, if at % 7 < 3 { 255 } else { 0 }, 255]).collect();
+    for slot in ["metallicRoughnessTexture", "occlusionTexture"] {
+        let shot = |shared: bool| {
+            let mut gltf = Gltf::default();
+            let texture = gltf.image(&maps, size, size);
+            let mut material = json!({ "pbrMetallicRoughness": { "baseColorFactor": [0.8, 0.7, 0.6, 1.0] } });
+            if slot == "occlusionTexture" {
+                material[slot] = json!({ "index": texture });
+            } else {
+                material["pbrMetallicRoughness"][slot] = json!({ "index": texture });
+            }
+            gltf.place(&Mesh::cube(1.0), material, [0.0; 3], [1.0; 3]);
+            if shared {
+                gltf.material(json!({ "normalTexture": { "index": texture } }));
+            }
+            let mut scene = gltf.scene();
+            assert_eq!(scene.textures[0].channels == Channels::All, shared, "{slot}");
+            let mut renderer = renderer();
+            let mut model = upload(&mut renderer, &mut scene);
+            let view = view(&model, &scene, SIZE);
+            draw(&mut renderer, &mut model, &view, &PLAIN, 1, SIZE)
+        };
+        let (part, whole) = (shot(false), shot(true));
+        part.save(&format!("channels_{slot}"));
+        assert!(part.covered() > 500 && part.changed(&whole, 1) == 0, "{slot}: {} pixels differ", part.changed(&whole, 1));
+    }
+}
+
+#[test]
+fn drawing_again_after_resting_looks_the_same() {
+    let mut renderer = renderer();
+    let mut scene = open("still.glb");
+    let mut model = upload(&mut renderer, &mut scene);
+    let view = view(&model, &scene, SIZE);
+    let first = draw(&mut renderer, &mut model, &view, &PLAIN, 1, SIZE);
+    renderer.rest();
+    assert!(Shot::new(SIZE.0, SIZE.1, renderer.capture(None).unwrap()) == first);
+    assert!(draw(&mut renderer, &mut model, &view, &PLAIN, 1, SIZE) == first);
+}
+
+#[test]
+fn turning_a_large_see_through_model_sorts_it_again() {
+    let mut gltf = Gltf::default();
+    gltf.place(&Mesh::sphere(1.0, 300, 240), with(color([0.2, 0.4, 0.9, 0.5]), json!({ "alphaMode": "BLEND", "doubleSided": true })), [0.0; 3], [1.0; 3]);
+    gltf.place(&Mesh::cube(0.4), with(color([0.9, 0.2, 0.1, 0.5]), json!({ "alphaMode": "BLEND", "doubleSided": true })), [0.8, 0.0, 0.0], [1.0; 3]);
+    let looks = |yaws: &[f32]| {
+        let mut scene = gltf.scene();
+        let mut renderer = renderer();
+        let mut model = upload(&mut renderer, &mut scene);
+        let mut shot = None;
+        for yaw in yaws {
+            let seen = camera(&model, &scene, *yaw, 0.2, 4.0 / 3.0).view(4.0 / 3.0, model.center, model.radius);
+            shot = Some(draw(&mut renderer, &mut model, &seen, &PLAIN, 1, SIZE));
+        }
+        shot.unwrap()
+    };
+    let (fresh, turned) = (looks(&[2.5]), looks(&[0.0, 1.0, 2.5]));
+    fresh.save("sorted_again");
+    assert!(fresh.covered() > 500 && fresh.changed(&turned, 1) == 0, "{} pixels differ", fresh.changed(&turned, 1));
 }

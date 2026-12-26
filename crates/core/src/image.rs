@@ -11,6 +11,7 @@ pub const MAX_SIZE: u32 = 16384;
 const DECODING: usize = 128 << 20;
 const READ: usize = 1 << 16;
 const SOFT_EDGE: usize = 8;
+const SMALL: u32 = 128 * 128;
 pub const IMAGES: [&str; 5] = ["png", "gif", "bmp", "webp", "tga"];
 
 pub enum Source {
@@ -38,6 +39,10 @@ impl Pixels {
     pub fn crop(&self, [left, top, width, height]: [u32; 4]) -> Self {
         let rows = self.rgba.chunks_exact(self.width as usize * 4).skip(top as usize).take(height as usize);
         Self { width, height, rgba: rows.flat_map(|row| &row[left as usize * 4..(left + width) as usize * 4]).copied().collect() }
+    }
+
+    pub fn small(&self) -> bool {
+        self.width * self.height <= SMALL
     }
 
     pub fn coverage(&self) -> Coverage {
