@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.6.0",
+    "date": "2026-12-26",
+    "new": [
+      "When there is an update, FocusViewer shows you what has changed since your version",
+      "Updates can be put off with \"Remind me later\", which asks again after 24 hours, or skipped with \"Ignore this update\", which waits for the next version",
+      "Animated textures in `.bbmodel` files now play"
+    ],
+    "changed": [
+      "Models use a lot less memory, in the viewer, thumbnails and preview pane. A large `.obj` map that used to need 10 GB now needs under 500 MB",
+      "Large `.obj` files load faster",
+      "Opening `.mtl` files with FocusViewer is now ticked by default"
+    ]
+  },
+  {
     "version": "0.5.1",
     "date": "2026-12-24",
     "new": [
