@@ -1,7 +1,8 @@
 mod common;
 
-use common::{Folder, fail, line_count, near, near3, parse};
+use common::{Folder, corners, fail, line_count, near, near3, parse};
 use focusviewer::scene::{Alpha, BASE, EMISSIVE, Motion, Scene};
+use glam::Vec3;
 use std::io::Write;
 
 fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -444,6 +445,32 @@ fn bbmodel_cubes_groups_and_textures() {
     assert!(material.textures[BASE].is_some() && material.textures[EMISSIVE].is_some() && !material.double_sided);
     assert!(scene.textures[material.textures[BASE].unwrap().texture].sampling.nearest);
     assert!(scene.problems.is_empty(), "{:?}", scene.problems);
+}
+
+#[test]
+fn cubes_with_negative_sizes_turn_inside_out() {
+    let face = serde_json::json!({ "uv": [0, 0, 16, 16], "texture": "#all" });
+    for flipped in 0..8 {
+        let side = |low: bool| [0, 1, 2].map(|axis| if (flipped >> axis & 1 == 1) == low { 12 } else { 4 });
+        let faces = serde_json::json!({ "north": face, "south": face, "east": face, "west": face, "up": face, "down": face });
+        let java = serde_json::json!({ "elements": [{ "from": side(true), "to": side(false), "faces": faces }] }).to_string();
+        let plain = ["north", "south", "east", "west", "up", "down"].map(|direction| (direction.to_string(), serde_json::json!({ "uv": [0, 0, 16, 16] })));
+        let plain = serde_json::Value::Object(plain.into_iter().collect());
+        let blockbench = bbmodel("java_block", serde_json::json!([{ "uuid": "a", "from": side(true), "to": side(false), "faces": plain }]), serde_json::json!(["a"]), serde_json::json!([]));
+        for (name, text) in [("cube.json", java), ("cube.bbmodel", blockbench)] {
+            let scene = parse(text, name);
+            let middle = (scene.low + scene.high) / 2.0;
+            let corners = corners(&scene);
+            assert_eq!(corners.len(), 36, "{name} flipped {flipped:03b}");
+            for triangle in corners.chunks(3) {
+                let [a, b, c] = [0, 1, 2].map(|at| Vec3::from(triangle[at].position));
+                let front = (b - a).cross(c - a).normalize();
+                let outward = front.dot(a - middle) > 0.0;
+                assert_eq!(outward, i32::count_ones(flipped) % 2 == 0, "{name} flipped {flipped:03b}: {front}");
+                assert!(near3(front, triangle[0].normal), "{name} flipped {flipped:03b}: lit from {:?}, not {front}", triangle[0].normal);
+            }
+        }
+    }
 }
 
 #[test]

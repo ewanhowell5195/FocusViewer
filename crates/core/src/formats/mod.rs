@@ -174,6 +174,12 @@ fn facing(direction: &str) -> Vec3 {
     }
 }
 
+fn cube_facing(direction: &str, from: Vec3, to: Vec3) -> Vec3 {
+    let facing = facing(direction);
+    let sides = Vec3::select(facing.cmpne(Vec3::ZERO), Vec3::ONE, to - from);
+    if sides.element_product() < 0.0 { -facing } else { facing }
+}
+
 pub fn read(input: Input, path: Option<&Path>) -> Result<File> {
     let extension = path.and_then(Path::extension).map(|extension| extension.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let folder = path.and_then(Path::parent);

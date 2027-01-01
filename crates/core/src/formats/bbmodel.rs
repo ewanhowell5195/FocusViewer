@@ -1,5 +1,5 @@
 use super::builder::{Builder, Look, Part, extend, guess_cutout, linear_color, surface};
-use super::{facing, flag, floats, list, number, triple};
+use super::{cube_facing, facing, flag, floats, list, number, triple};
 use crate::geometry::pack_normal;
 use crate::gltf::{File, decode_base64};
 use crate::image::MAX_SIZE;
@@ -269,7 +269,7 @@ impl<'a> Load<'a> {
                 let texel = Vec2::new(uv[0] + (uv[2] - uv[0]) * across, uv[1] + (uv[3] - uv[1]) * down);
                 part.uvs.push([texel.x / uv_size.x, texel.y / uv_size.y / frames]);
             }
-            let normal = (normals * facing(direction)).normalize_or_zero();
+            let normal = (normals * cube_facing(direction, from, to)).normalize_or_zero();
             let outward = (upright[1] - upright[0]).cross(upright[2] - upright[0]).dot(facing(direction)) >= 0.0;
             part.positions.extend(corners.map(|corner| corner.to_array()));
             part.normals.extend([pack_normal(normal); 4]);

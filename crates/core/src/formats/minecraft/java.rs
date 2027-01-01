@@ -1,6 +1,6 @@
 use super::{Assets, obj, split};
 use crate::formats::builder::{Builder, Look, Part, extend, linear_color, surface};
-use crate::formats::{facing, flag, floats, number, text, triple};
+use crate::formats::{cube_facing, facing, flag, floats, number, text, triple};
 use crate::geometry::pack_normal;
 use crate::gltf::{File, GuiLight};
 use crate::image::{Pixels, decode, encode_png};
@@ -890,7 +890,7 @@ impl Load {
                     rotate_uv(&mut quad, if turned == "north" { -lock_z } else { lock_z });
                 }
             }
-            let normal = (normals * facing(direction)).normalize_or_zero();
+            let normal = (normals * cube_facing(direction, from, to)).normalize_or_zero();
             let (shading, shade) = lighting(normal, shade_override(element), gui);
             let view = gui.map_or(Mat4::IDENTITY, |(view, _)| view);
             let placed_corners = corners(direction, from, to).map(|point| view.transform_point3(matrix.transform_point3(point)));
