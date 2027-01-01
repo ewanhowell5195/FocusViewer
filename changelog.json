@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.6.1",
+    "date": "2027-01-01",
+    "fixed": [
+      "Cubes with a negative size in Minecraft and Blockbench models now show inside out, like they do in the game"
+    ]
+  },
+  {
     "version": "0.6.0",
     "date": "2026-12-26",
     "new": [
